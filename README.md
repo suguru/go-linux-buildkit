@@ -173,3 +173,7 @@ See the [design docs](docs/README.md) for package boundaries and planned work.
 
 - `go test -tags integration ./internal/builder -run 'Test(SSHForwarding|GitAdd)'` runs local agent and Git fixtures using a Unix socket and loopback networking.
 - `go test -tags buildkit ./internal/builder -run TestBuildKitComparison -v` uses a separately configured `buildctl` and BuildKit daemon. It records the versions and platform and compares the scratch fixture's file contents, permissions, ownership and runtime configuration.
+
+## License
+
+[MIT](LICENSE) © 2026 Suguru Namura
