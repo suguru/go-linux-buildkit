@@ -42,7 +42,7 @@ Keep the builder callable from Go. Pass a context, input paths, base bindings, o
 
 Target the supported subset of [Dockerfile semantics](https://docs.docker.com/reference/dockerfile/). BuildKit is an optional comparison tool. The first release does not expose its daemon API, accept arbitrary frontends or implement its cache protocol.
 
-Target `linux/arm64`, matching [go-linux v0.1.1](https://github.com/goccy/go-linux/tree/v0.1.1). Keep registry access separate from guest networking. With `--pull`, the registry client selects the platform manifest and streams its original layers through the OCI verifier.
+Target `linux/arm64`, matching [go-linux v0.2.0](https://github.com/goccy/go-linux/tree/v0.2.0). Keep registry access separate from guest networking. With `--pull`, the registry client selects the platform manifest and streams its original layers through the OCI verifier.
 
 ## Delivery order
 

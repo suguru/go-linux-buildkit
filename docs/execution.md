@@ -34,7 +34,7 @@ Fresh boots cost time but force each RUN to depend only on persisted image state
 
 ## Runtime integration checks
 
-Use the [go-linux API](https://pkg.go.dev/github.com/goccy/go-linux@v0.1.1) behind a small adapter. Before promising metadata fidelity, verify that the guest filesystem exposes ownership, hard-link identity and timestamps, and test process cleanup with a background writer. Treat gaps as release blockers for affected cases.
+Use the [go-linux API](https://pkg.go.dev/github.com/goccy/go-linux@v0.2.0) behind a small adapter. Before promising metadata fidelity, verify that the guest filesystem exposes ownership, hard-link identity and timestamps, and test process cleanup with a background writer. Treat gaps as release blockers for affected cases.
 
 Test with no Docker installation, no socket, no external network and an isolated temporary image cache. Include a failing RUN after a successful COPY, a canceled command, and a second RUN that reads a previous result. Assert that failures leave no published image. Limit the initial implementation to trusted build inputs pending isolation and resource-limit testing.
 
