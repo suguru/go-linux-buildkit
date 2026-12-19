@@ -10,7 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
-	"slices"
+	"runtime/debug"
 	"strings"
 
 	"github.com/moby/patternmatcher"
@@ -31,41 +31,83 @@ type Options struct {
 	Stdout, Stderr          io.Writer
 }
 
-// Every dependency precedes its consumer, so a reverse pass finds the
-// complete set of stages needed to produce the requested image.
-func requiredStages(steps []dockerfile.Step, target string) ([]bool, error) {
-	last := steps[len(steps)-1].Stage
-	selected := last
-	if target != "" {
-		selected = -1
-		for _, s := range steps {
-			if s.Op == "FROM" && strings.EqualFold(s.Name, target) {
-				selected = s.Stage
-				break
-			}
-		}
-		if selected < 0 {
-			return nil, fmt.Errorf("unknown target stage %q", target)
-		}
+// Resolve symlinks in the existing prefix before creating cache directories.
+func canonical(name string) (string, error) {
+	abs, err := filepath.Abs(name)
+	if err != nil {
+		return "", err
 	}
-	needed := make([]bool, last+1)
-	needed[selected] = true
-	for i := len(steps) - 1; i >= 0; i-- {
-		s := steps[i]
-		if !needed[s.Stage] {
-			continue
+	prefix := abs
+	for {
+		resolved, err := filepath.EvalSymlinks(prefix)
+		if err == nil {
+			suffix, err := filepath.Rel(prefix, abs)
+			return filepath.Join(resolved, suffix), err
 		}
-		for _, index := range s.Depends {
-			if index >= 0 {
-				needed[index] = true
-			}
+		if !os.IsNotExist(err) || prefix == filepath.Dir(prefix) {
+			return "", err
 		}
-		if s.Source >= 0 {
-			needed[s.Source] = true
+		if _, statErr := os.Lstat(prefix); statErr == nil {
+			return "", err
 		}
+		prefix = filepath.Dir(prefix)
 	}
-	return needed, nil
 }
+
+func checkDirectories(opt Options, output string) error {
+	roots := []string{opt.Context}
+	for _, dir := range opt.Contexts {
+		roots = append(roots, dir)
+	}
+	for _, dir := range roots {
+		src, err := canonical(dir)
+		if err != nil {
+			return err
+		}
+		root, err := os.Stat(src)
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		for kind, dest := range map[string]string{"output": output, "cache": opt.CacheDir} {
+			if dest == "" {
+				continue
+			}
+			rel, err := filepath.Rel(src, dest)
+			if err != nil {
+				return err
+			}
+			if filepath.IsLocal(rel) {
+				return fmt.Errorf("%s must be outside context %s", kind, dir)
+			}
+			// On case-insensitive volumes a different spelling can name the same directory.
+			if root != nil {
+				for parent := dest; ; parent = filepath.Dir(parent) {
+					if info, err := os.Stat(parent); err == nil && os.SameFile(info, root) {
+						return fmt.Errorf("%s must be outside context %s", kind, dir)
+					}
+					if parent == filepath.Dir(parent) {
+						break
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+var runtimeVersion = func() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if dep.Path == "github.com/goccy/go-linux" {
+				if dep.Replace != nil {
+					dep = dep.Replace
+				}
+				return dep.Path + "@" + dep.Version + " " + dep.Sum
+			}
+		}
+	}
+	return "unknown"
+}()
 
 func Build(ctx context.Context, opt Options) (digest.Digest, error) {
 	if opt.Output == "" || opt.Context == "" {
@@ -88,8 +130,14 @@ func Build(ctx context.Context, opt Options) (digest.Digest, error) {
 		return "", err
 	}
 	output = filepath.Join(parent, filepath.Base(output))
-	if rel, err := filepath.Rel(src, output); err != nil || filepath.IsLocal(rel) {
-		return "", fmt.Errorf("output must be outside context")
+	if opt.CacheDir != "" {
+		opt.CacheDir, err = canonical(opt.CacheDir)
+		if err != nil {
+			return "", err
+		}
+	}
+	if err := checkDirectories(opt, output); err != nil {
+		return "", err
 	}
 	if _, err = os.Lstat(output); !os.IsNotExist(err) {
 		return "", fmt.Errorf("output must be a new path: %s", output)
@@ -117,48 +165,36 @@ func Build(ctx context.Context, opt Options) (digest.Digest, error) {
 		return "", err
 	}
 	defer os.RemoveAll(temp)
-	needed, err := requiredStages(steps, opt.Target)
-	if err != nil {
-		return "", err
-	}
-	stages := make([]*oci.Layout, len(needed))
+	stages := make([]*oci.Layout, steps[len(steps)-1].Stage+1)
 	if opt.CacheDir != "" {
 		if err := os.MkdirAll(opt.CacheDir, 0700); err != nil {
 			return "", err
 		}
-		cache, err := filepath.Abs(opt.CacheDir)
-		if err != nil {
-			return "", err
-		}
-		cache, err = filepath.EvalSymlinks(cache)
-		if err != nil {
-			return "", err
-		}
-		if rel, err := filepath.Rel(src, cache); err != nil || filepath.IsLocal(rel) {
-			return "", fmt.Errorf("cache must be outside context")
-		}
-		opt.CacheDir = cache
 	}
-	resolver := sources{local: sourceTree{root: root, ignore: ignore}, stages: stages, external: map[string]sourceTree{}, opt: opt, temp: temp}
+	resolver := sources{local: sourceTree{root: root, ignore: ignore, index: new(map[string]byte)}, stages: stages, external: map[string]sourceTree{}, images: map[string]*oci.Layout{}, opt: opt, temp: temp}
 	defer resolver.close()
-	stageArgs := make([]dockerfile.Env, len(needed))
+	steps, release, err := resolver.plan(ctx, steps)
+	if err != nil {
+		return "", err
+	}
+	stageArgs := make([]dockerfile.Env, len(stages))
 	var layout *oci.Layout
 	cmdSet := false
-	for pos := 0; pos < len(steps); pos++ {
-		s := steps[pos]
+	for pos, s := range steps {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
-		if !needed[s.Stage] {
-			continue
-		}
 		if s.Op == "FROM" {
-			if layout != nil {
-				if _, err = layout.Save(); err != nil {
-					return "", err
+			if pos > 0 {
+				for _, idx := range release[steps[pos-1].Stage] {
+					if err := os.RemoveAll(stages[idx].Dir); err != nil {
+						return "", err
+					}
+					stages[idx] = nil
+					stageArgs[idx] = nil
 				}
 			}
-			layout, err = oci.New(filepath.Join(temp, fmt.Sprintf("stage-%d", s.Stage)))
+			layout, err = oci.NewWithContext(ctx, filepath.Join(temp, fmt.Sprintf("stage-%d", s.Stage)))
 			if err != nil {
 				return "", s.Error(err)
 			}
@@ -167,27 +203,12 @@ func Build(ctx context.Context, opt Options) (digest.Digest, error) {
 			stageArgs[s.Stage] = dockerfile.Env{}
 			if s.Source >= 0 {
 				stageArgs[s.Stage] = maps.Clone(stageArgs[s.Source])
-				err = layout.Import(stages[s.Source].Dir)
+				err = layout.Inherit(stages[s.Source])
 			} else if s.Args[0] != "scratch" {
-				base, ok := opt.Bases[s.Args[0]]
-				if ok {
-					err = layout.Import(base)
-				} else if opt.Pull {
-					err = layout.Pull(ctx, s.Args[0])
-				} else {
-					return "", s.Error(fmt.Errorf("unbound base %q (use --base or --pull)", s.Args[0]))
-				}
+				err = layout.Inherit(resolver.images[s.Args[0]])
 			}
 			if err != nil {
 				return "", s.Error(err)
-			}
-			if len(layout.OnBuild) > 0 {
-				triggers, err := opt.triggers(s, layout.OnBuild)
-				if err != nil {
-					return "", s.Error(err)
-				}
-				layout.OnBuild = nil
-				steps = slices.Insert(steps, pos+1, triggers...)
 			}
 			continue
 		}
@@ -246,7 +267,7 @@ func Build(ctx context.Context, opt Options) (digest.Digest, error) {
 				runOpt.Network = false
 			}
 			if opt.CacheDir != "" && len(s.Mounts) == 0 && !runOpt.Network {
-				key, err := json.Marshal([]any{"linux/arm64-v2", id, s.Args, s.Script, env})
+				key, err := json.Marshal([]any{"linux/arm64-v3", runtimeVersion, id, s.Args, s.Script, env})
 				if err != nil {
 					return "", s.Error(err)
 				}

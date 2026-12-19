@@ -41,6 +41,21 @@ func bind(ctx context.Context, src sourceTree, source, temp string) (string, err
 	if err != nil {
 		return "", err
 	}
+	writeFile := func(dst string, h *tar.Header, r io.Reader) error {
+		if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(h.Mode))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(f, r)
+		return err
+	}
+	files := map[string]string{}
+	first := map[string]string{}
+	var names []string
 	for name, kind := range entries {
 		if name == source || source != "." && !strings.HasPrefix(name, source+"/") {
 			continue
@@ -55,20 +70,35 @@ func bind(ctx context.Context, src sourceTree, source, temp string) (string, err
 		if kind != tar.TypeReg && kind != tar.TypeLink {
 			return "", fmt.Errorf("unsupported bind input %q", name)
 		}
-		err := src.read(name, kind, func(h *tar.Header, r io.Reader) error {
-			if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
-				return err
+		if src.stage != nil {
+			key := src.identity(name)
+			if prev, ok := first[key]; ok {
+				files[name] = files[prev]
+				continue
 			}
-			f, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fs.FileMode(h.Mode))
-			if err != nil {
-				return err
-			}
-			defer f.Close()
-			_, err = io.Copy(f, r)
-			return err
-		})
-		if err != nil {
+			first[key] = name
+			names = append(names, name)
+			files[name] = dst
+			continue
+		}
+		if err := src.read(ctx, name, kind, func(h *tar.Header, r io.Reader) error { return writeFile(dst, h, r) }); err != nil {
 			return "", err
+		}
+	}
+	if len(names) > 0 {
+		if err := src.stage.ReadFiles(names, func(h *tar.Header, r io.Reader) error { return writeFile(files[h.Name], h, r) }); err != nil {
+			return "", err
+		}
+		for name, original := range files {
+			dst := filepath.Join(dir, strings.TrimPrefix(name, source+"/"))
+			if dst != original {
+				if err := os.MkdirAll(filepath.Dir(dst), 0755); err != nil {
+					return "", err
+				}
+				if err := os.Link(original, dst); err != nil {
+					return "", err
+				}
+			}
 		}
 	}
 	return dir, nil

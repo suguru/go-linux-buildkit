@@ -3,10 +3,13 @@ package oci
 
 import (
 	"archive/tar"
+	"context"
 	_ "crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -34,6 +37,7 @@ func (l *Layout) FileIdentity(name string) string {
 }
 
 type Layout struct {
+	ctx         context.Context
 	Dir         string
 	Image       v1.Image
 	Shell       []string
@@ -47,12 +51,82 @@ type Layout struct {
 }
 
 func New(dir string) (*Layout, error) {
+	return NewWithContext(context.Background(), dir)
+}
+
+func NewWithContext(ctx context.Context, dir string) (*Layout, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Join(dir, "blobs", "sha256"), 0755); err != nil {
 		return nil, err
 	}
-	return &Layout{Dir: dir, Paths: map[string]byte{}, Links: map[string]tar.Header{}, Directories: map[string]tar.Header{}, files: map[string]fileRef{}, Layers: []v1.Descriptor{}, Image: v1.Image{
+	return &Layout{ctx: ctx, Dir: dir, Paths: map[string]byte{}, Links: map[string]tar.Header{}, Directories: map[string]tar.Header{}, files: map[string]fileRef{}, Layers: []v1.Descriptor{}, Image: v1.Image{
 		Platform: v1.Platform{Architecture: "arm64", OS: "linux"}, RootFS: v1.RootFS{Type: "layers", DiffIDs: []digest.Digest{}},
 	}}, nil
+}
+
+// Inherit shares verified, immutable blobs inside the private build directory.
+// Config and path indexes remain independently mutable in each stage.
+func (l *Layout) Inherit(base *Layout) error {
+	data, err := json.Marshal(base.config())
+	if err != nil {
+		return err
+	}
+	var cfg imageConfig
+	if err = json.Unmarshal(data, &cfg); err != nil {
+		return err
+	}
+	if err = l.configure(cfg, len(base.Layers)); err != nil {
+		return err
+	}
+	l.OnBuild = nil
+	l.Paths = maps.Clone(base.Paths)
+	l.files = maps.Clone(base.files)
+	l.Links = maps.Clone(base.Links)
+	l.Directories = maps.Clone(base.Directories)
+	linked := map[digest.Digest]bool{}
+	for _, d := range base.Layers {
+		if err := l.ctx.Err(); err != nil {
+			return err
+		}
+		if !linked[d.Digest] {
+			name := blob(d.Digest)
+			src := filepath.Join(base.Dir, name)
+			if err := os.Link(src, filepath.Join(l.Dir, name)); err != nil {
+				stored, err := l.store(d.MediaType, func(w io.Writer) error {
+					f, err := os.Open(src)
+					if err != nil {
+						return err
+					}
+					defer f.Close()
+					_, err = io.Copy(w, f)
+					return err
+				})
+				if err != nil {
+					return err
+				}
+				if stored.Digest != d.Digest || stored.Size != d.Size {
+					return fmt.Errorf("invalid inherited layer %s", d.Digest)
+				}
+			}
+			linked[d.Digest] = true
+		}
+		l.Layers = append(l.Layers, d)
+	}
+	return nil
+}
+
+type contextWriter struct {
+	ctx context.Context
+	w   io.Writer
+}
+
+func (w contextWriter) Write(p []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return w.w.Write(p)
 }
 
 func blob(d digest.Digest) string { return "blobs/sha256/" + d.Encoded() }
@@ -64,7 +138,7 @@ func (l *Layout) store(kind string, write func(io.Writer) error) (v1.Descriptor,
 	}
 	defer os.Remove(f.Name())
 	hash := digest.SHA256.Digester()
-	err = write(io.MultiWriter(f, hash.Hash()))
+	err = write(contextWriter{l.ctx, io.MultiWriter(f, hash.Hash())})
 	closeErr := f.Close()
 	if err != nil {
 		return v1.Descriptor{}, err
@@ -85,39 +159,51 @@ func (l *Layout) Layer(text string, write func(*tar.Writer) error) error {
 	return l.CachedLayer(text, "", write)
 }
 
+var errCorruptCache = errors.New("invalid cached layer digest")
+
 func (l *Layout) CachedLayer(text, cache string, write func(*tar.Writer) error) error {
 	history := v1.History{CreatedBy: text, EmptyLayer: true}
 	if write != nil {
+		var d v1.Descriptor
+		var err error
 		hit := false
-		d, err := l.store(v1.MediaTypeImageLayer, func(w io.Writer) error {
-			if cache != "" {
+		if cache != "" {
+			d, err = l.store(v1.MediaTypeImageLayer, func(w io.Writer) error {
 				f, err := os.Open(cache)
-				if err == nil {
-					defer f.Close()
-					expected := make([]byte, 64)
-					if _, err := io.ReadFull(f, expected); err != nil {
-						return err
-					}
-					hash := digest.SHA256.Digester()
-					if _, err := io.Copy(io.MultiWriter(w, hash.Hash()), f); err != nil {
-						return err
-					}
-					if hash.Digest().Encoded() != string(expected) {
-						return fmt.Errorf("invalid cached layer digest")
-					}
-					hit = true
-					return nil
-				}
-				if !os.IsNotExist(err) {
+				if err != nil {
 					return err
 				}
-			}
-			tw := tar.NewWriter(w)
-			if err := write(tw); err != nil {
+				defer f.Close()
+				expected := make([]byte, 64)
+				if _, err := io.ReadFull(f, expected); err != nil {
+					if err == io.EOF || err == io.ErrUnexpectedEOF {
+						return errCorruptCache
+					}
+					return err
+				}
+				hash := digest.SHA256.Digester()
+				if _, err := io.Copy(io.MultiWriter(w, hash.Hash()), f); err != nil {
+					return err
+				}
+				if hash.Digest().Encoded() != string(expected) {
+					return errCorruptCache
+				}
+				return nil
+			})
+			if err != nil && !os.IsNotExist(err) && !errors.Is(err, errCorruptCache) {
 				return err
 			}
-			return tw.Close()
-		})
+			hit = err == nil
+		}
+		if !hit {
+			d, err = l.store(v1.MediaTypeImageLayer, func(w io.Writer) error {
+				tw := tar.NewWriter(w)
+				if err := write(tw); err != nil {
+					return err
+				}
+				return tw.Close()
+			})
+		}
 		if err != nil {
 			return err
 		}
@@ -144,15 +230,19 @@ func (l *Layout) putJSON(kind string, v any) (v1.Descriptor, error) {
 	return l.store(kind, func(w io.Writer) error { return json.NewEncoder(w).Encode(v) })
 }
 
-// Save replaces the private image index. Drop any intermediate manifests,
-// configs and empty tar blobs left over from previous RUN steps.
-func (l *Layout) Save() (digest.Digest, error) {
+func (l *Layout) config() imageConfig {
 	image := imageConfig{Image: l.Image}
 	image.Config.ImageConfig = l.Image.Config
 	image.Config.Shell = l.Shell
 	image.Config.Healthcheck = l.Health
 	image.Config.OnBuild = l.OnBuild
-	config, err := l.putJSON(v1.MediaTypeImageConfig, image)
+	return image
+}
+
+// Save replaces the private image index. Drop any intermediate manifests,
+// configs and empty tar blobs left over from previous RUN steps.
+func (l *Layout) Save() (digest.Digest, error) {
+	config, err := l.putJSON(v1.MediaTypeImageConfig, l.config())
 	if err != nil {
 		return "", err
 	}
@@ -227,7 +317,7 @@ func (l *Layout) cacheLayer(name string, d v1.Descriptor) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	_, err = io.Copy(f, io.MultiReader(strings.NewReader(d.Digest.Encoded()), src))
+	_, err = io.Copy(contextWriter{l.ctx, f}, io.MultiReader(strings.NewReader(d.Digest.Encoded()), src))
 	closeErr := f.Close()
 	if err != nil {
 		return err

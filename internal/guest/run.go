@@ -160,6 +160,9 @@ func scan(ctx context.Context, vm *linux.Machine, excluded map[string]bool) (tre
 	}
 	defer f.Close()
 	result := tree{}
+	// Hash each inode once per scan, even if many names point at it.
+	hashes := map[[2]uint64][32]byte{}
+	buf := make([]byte, 32*1024)
 	err = fs.WalkDir(f, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -198,7 +201,14 @@ func scan(ctx context.Context, vm *linux.Machine, excluded map[string]bool) (tre
 			if e.links > 1 {
 				e.inode = [2]uint64{stat.Dev, stat.Ino}
 			}
-			e.hash, err = copyFile(f, name, io.Discard)
+			if sum, ok := hashes[e.inode]; ok && e.links > 1 {
+				e.hash = sum
+			} else {
+				e.hash, err = copyFile(f, name, io.Discard, buf)
+				if e.links > 1 {
+					hashes[e.inode] = e.hash
+				}
+			}
 		case info.Mode()&fs.ModeSymlink != 0:
 			e.kind = tar.TypeSymlink
 			e.target, err = f.ReadLink(name)
@@ -210,7 +220,7 @@ func scan(ctx context.Context, vm *linux.Machine, excluded map[string]bool) (tre
 	})
 	return result, err
 }
-func copyFile(f fs.FS, name string, w io.Writer) ([32]byte, error) {
+func copyFile(f fs.FS, name string, w io.Writer, buf []byte) ([32]byte, error) {
 	var sum [32]byte
 	r, err := f.Open(name)
 	if err != nil {
@@ -218,7 +228,7 @@ func copyFile(f fs.FS, name string, w io.Writer) ([32]byte, error) {
 	}
 	defer r.Close()
 	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(w, h), r)
+	_, err = io.CopyBuffer(io.MultiWriter(w, h), r, buf)
 	copy(sum[:], h.Sum(nil))
 	return sum, err
 }
@@ -240,6 +250,7 @@ func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) erro
 		}
 	}
 	hardlinks := map[[2]uint64]string{}
+	buf := make([]byte, 32*1024)
 	for _, name := range slices.Sorted(maps.Keys(after)) {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -265,7 +276,7 @@ func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) erro
 			return err
 		}
 		if e.kind == tar.TypeReg {
-			sum, err := copyFile(f, name, tw)
+			sum, err := copyFile(f, name, tw, buf)
 			if err != nil {
 				return err
 			}

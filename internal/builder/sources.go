@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/suguru/go-linux-buildkit/internal/dockerfile"
 	"github.com/suguru/go-linux-buildkit/internal/oci"
@@ -15,6 +17,7 @@ type sources struct {
 	local    sourceTree
 	stages   []*oci.Layout
 	external map[string]sourceTree
+	images   map[string]*oci.Layout
 	opt      Options
 	temp     string
 }
@@ -48,19 +51,9 @@ func (r *sources) get(ctx context.Context, index int, ref string) (sourceTree, e
 			root.Close()
 			return tree, err
 		}
-		tree = sourceTree{root: root, ignore: ignore}
+		tree = sourceTree{root: root, ignore: ignore, index: new(map[string]byte)}
 	} else {
-		layout, err := oci.New(filepath.Join(r.temp, fmt.Sprintf("source-%d", len(r.external))))
-		if err != nil {
-			return tree, err
-		}
-		if dir, ok := r.opt.Bases[ref]; ok {
-			err = layout.Import(dir)
-		} else if r.opt.Pull {
-			err = layout.Pull(ctx, ref)
-		} else {
-			err = fmt.Errorf("unbound source %q", ref)
-		}
+		layout, err := r.image(ctx, ref)
 		if err != nil {
 			return tree, err
 		}
@@ -68,6 +61,29 @@ func (r *sources) get(ctx context.Context, index int, ref string) (sourceTree, e
 	}
 	r.external[ref] = tree
 	return tree, nil
+}
+
+func (r *sources) image(ctx context.Context, ref string) (*oci.Layout, error) {
+	if l := r.images[ref]; l != nil {
+		return l, nil
+	}
+	layout, err := oci.NewWithContext(ctx, filepath.Join(r.temp, fmt.Sprintf("source-%d", len(r.images))))
+	if err != nil {
+		return nil, err
+	}
+	if dir, ok := r.opt.Bases[ref]; ok {
+		err = layout.Import(dir)
+	} else if r.opt.Pull {
+		err = layout.Pull(ctx, ref)
+	} else {
+		err = fmt.Errorf("unbound source %q", ref)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	r.images[ref] = layout
+	return layout, nil
 }
 
 func (o Options) external(ref string) bool {
@@ -78,10 +94,10 @@ func (o Options) external(ref string) bool {
 
 // Re-parse each inherited trigger in the consuming stage. An imported
 // config must not inject extra stages or register recursive triggers.
-func (o Options) triggers(from dockerfile.Step, expressions []string) ([]dockerfile.Step, error) {
+func (o Options) triggers(from dockerfile.Step, expressions, prior []string) ([]dockerfile.Step, error) {
 	var result []dockerfile.Step
 	for _, expr := range expressions {
-		steps, err := dockerfile.Plan([]byte("FROM scratch\n"+expr), dockerfile.Options{External: o.external})
+		steps, err := dockerfile.Plan([]byte("FROM scratch\n"+expr), dockerfile.Options{External: o.external, PriorStages: prior})
 		if err != nil {
 			return nil, err
 		}
@@ -93,4 +109,75 @@ func (o Options) triggers(from dockerfile.Step, expressions []string) ([]dockerf
 		result = append(result, s)
 	}
 	return result, nil
+}
+
+// A stage only passes on its own ONBUILD instructions. Expand them in the
+// consuming namespace before marking dependencies, including mount sources.
+func (r *sources) plan(ctx context.Context, steps []dockerfile.Step) ([]dockerfile.Step, [][]int, error) {
+	n := steps[len(steps)-1].Stage + 1
+	groups := make([][]dockerfile.Step, n)
+	triggers := make([][]string, n)
+	names := make([]string, n)
+	selected := n - 1
+	if r.opt.Target != "" {
+		selected = -1
+	}
+	for _, s := range steps {
+		groups[s.Stage] = append(groups[s.Stage], s)
+		if s.Op == "FROM" {
+			names[s.Stage] = s.Name
+			if r.opt.Target != "" && strings.EqualFold(r.opt.Target, s.Name) {
+				selected = s.Stage
+			}
+		} else if s.Op == "ONBUILD" {
+			triggers[s.Stage] = append(triggers[s.Stage], s.Args[0])
+		}
+	}
+	if selected < 0 {
+		return nil, nil, fmt.Errorf("unknown target stage %q", r.opt.Target)
+	}
+	needed := make([]bool, n)
+	needed[selected] = true
+	release := make([][]int, n)
+	for i := selected; i >= 0; i-- {
+		if !needed[i] {
+			groups[i] = nil
+			continue
+		}
+		from := groups[i][0]
+		var expr []string
+		if from.Source >= 0 {
+			expr = triggers[from.Source]
+		} else if ref := from.Args[0]; ref != "scratch" {
+			if _, ok := r.opt.Bases[ref]; !ok && !r.opt.Pull {
+				return nil, nil, from.Error(fmt.Errorf("unbound base %q (use --base or --pull)", ref))
+			}
+			base, err := r.image(ctx, ref)
+			if err != nil {
+				return nil, nil, from.Error(err)
+			}
+			expr = base.OnBuild
+		}
+		if len(expr) > 0 {
+			extra, err := r.opt.triggers(from, expr, names[:i])
+			if err != nil {
+				return nil, nil, from.Error(err)
+			}
+			groups[i] = slices.Insert(groups[i], 1, extra...)
+		}
+		// Walking backwards makes the first reference the last consumer.
+		mark := func(index int) {
+			if index >= 0 && !needed[index] {
+				needed[index] = true
+				release[i] = append(release[i], index)
+			}
+		}
+		for _, s := range groups[i] {
+			mark(s.Source)
+			for _, idx := range s.Depends {
+				mark(idx)
+			}
+		}
+	}
+	return slices.Concat(groups[:selected+1]...), release, nil
 }

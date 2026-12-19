@@ -3,13 +3,16 @@ package oci
 import (
 	"archive/tar"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/klauspost/compress/zstd"
@@ -104,6 +107,18 @@ func (l *Layout) Import(dir string) error {
 	return nil
 }
 
+type contextReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
+}
+
 func (l *Layout) readLayer(d v1.Descriptor, read func(io.Reader) error) error {
 	f, err := os.Open(filepath.Join(l.Dir, blob(d.Digest)))
 	if err != nil {
@@ -130,7 +145,7 @@ func (l *Layout) readLayer(d v1.Descriptor, read func(io.Reader) error) error {
 	default:
 		return fmt.Errorf("unsupported layer %s", d.MediaType)
 	}
-	return read(src)
+	return read(contextReader{l.ctx, src})
 }
 
 func layerPath(name string) string {
@@ -139,29 +154,69 @@ func layerPath(name string) string {
 
 // ReadFile streams the current version of a file without unpacking the layer.
 func (l *Layout) ReadFile(src string, read func(*tar.Header, io.Reader) error) error {
-	ref, ok := l.files[src]
-	if !ok {
-		return fmt.Errorf("expected a regular stage file at /%s", src)
+	return l.ReadFiles([]string{src}, read)
+}
+
+// ReadFiles streams one representative per file identity in layer and tar
+// order. Callers handle additional hard links to the same content.
+func (l *Layout) ReadFiles(names []string, read func(*tar.Header, io.Reader) error) error {
+	groups := map[int]map[string]string{}
+	for _, src := range names {
+		ref, ok := l.files[src]
+		if !ok {
+			return fmt.Errorf("expected a regular stage file at /%s", src)
+		}
+		for parent := path.Dir(src); parent != "."; parent = path.Dir(parent) {
+			if l.Paths[parent] != tar.TypeDir {
+				return fmt.Errorf("not a directory: %s", parent)
+			}
+		}
+		if groups[ref.layer] == nil {
+			groups[ref.layer] = map[string]string{}
+		}
+		if _, exists := groups[ref.layer][ref.name]; exists {
+			return fmt.Errorf("duplicate file identity at %s", src)
+		}
+		groups[ref.layer][ref.name] = src
 	}
-	for parent := path.Dir(src); parent != "."; parent = path.Dir(parent) {
-		if l.Paths[parent] != tar.TypeDir {
-			return fmt.Errorf("not a directory: %s", parent)
+	for _, i := range slices.Sorted(maps.Keys(groups)) {
+		pending := groups[i]
+		err := l.readLayer(l.Layers[i], func(r io.Reader) error {
+			tr := tar.NewReader(r)
+			for len(pending) > 0 {
+				h, err := tr.Next()
+				if err != nil {
+					return err
+				}
+				key := layerPath(h.Name)
+				src, ok := pending[key]
+				if !ok || h.Typeflag != tar.TypeReg {
+					continue
+				}
+				h.Name = src
+				if err := read(h, tr); err != nil {
+					return err
+				}
+				delete(pending, key)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
-	return l.readLayer(l.Layers[ref.layer], func(r io.Reader) error {
-		tr := tar.NewReader(r)
-		for {
-			h, err := tr.Next()
-			if err != nil {
-				return err
-			}
-			if layerPath(h.Name) != ref.name || h.Typeflag != tar.TypeReg {
-				continue
-			}
-			h.Name = src
-			return read(h, tr)
+	return nil
+}
+
+func (l *Layout) removeTree(target string, keepRoot bool) {
+	for p := range l.Paths {
+		if target == "." || strings.HasPrefix(p, target+"/") || (!keepRoot && p == target) {
+			delete(l.Paths, p)
+			delete(l.files, p)
+			delete(l.Links, p)
+			delete(l.Directories, p)
 		}
-	})
+	}
 }
 
 func (l *Layout) apply(d v1.Descriptor, want digest.Digest) error {
@@ -194,14 +249,7 @@ func (l *Layout) apply(d v1.Descriptor, want digest.Digest) error {
 				if opaque {
 					target = path.Dir(name)
 				}
-				for p := range l.Paths {
-					if target == "." || strings.HasPrefix(p, target+"/") || (!opaque && p == target) {
-						delete(l.Paths, p)
-						delete(l.files, p)
-						delete(l.Links, p)
-						delete(l.Directories, p)
-					}
-				}
+				l.removeTree(target, opaque)
 			} else {
 				additions[name] = entry.Typeflag
 				if entry.Typeflag == tar.TypeDir || entry.Typeflag == tar.TypeSymlink || entry.Typeflag == tar.TypeLink {
@@ -214,6 +262,12 @@ func (l *Layout) apply(d v1.Descriptor, want digest.Digest) error {
 		}
 		if h.Digest() != want {
 			return fmt.Errorf("layer DiffID mismatch for %s", d.Digest)
+		}
+		// Remove lower descendants before applying any additions, independent of map order.
+		for p, kind := range additions {
+			if kind != tar.TypeDir && l.Paths[p] == tar.TypeDir {
+				l.removeTree(p, false)
+			}
 		}
 		for p, kind := range additions {
 			l.Paths[p] = kind

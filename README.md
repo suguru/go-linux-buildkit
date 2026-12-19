@@ -16,7 +16,7 @@ go run ./cmd/go-linux-buildkit build --output "$work/out" "$work/context"
 
 The [Dockerfile](examples/hello/Dockerfile) copies a static binary into scratch. Its first RUN writes a file. The next RUN reads it in a new guest and prints `hello from go-linux`. The CLI then prints the manifest digest. The directory `$work/out` contains `oci-layout`, `index.json` and `blobs/sha256/`.
 
-For a Dockerfile starting with `FROM base`, supply an existing OCI layout with one Linux arm64 manifest. The output must be a new path outside the context with an existing parent.
+For a Dockerfile starting with `FROM base`, supply an existing OCI layout with one Linux arm64 manifest. The output must be a new path with an existing parent. Keep the output and cache outside the main context and all named build contexts. The builder checks these paths after resolving symlinks.
 
 ```sh
 go run ./cmd/go-linux-buildkit build --base base=./base-oci --output ./out ./context
@@ -129,7 +129,7 @@ The host downloads the base image. The guest can run this example offline. A sec
 - Git `ADD` accepts a single public HTTP(S) URL ending in `.git` or a `git://` URL, with optional `#ref:subdir`, commit checksum and `--keep-git-dir=true`. The host needs Git for this operation. Submodules and authenticated Git fetches are unsupported.
 - `RUN`, `CMD` and `ENTRYPOINT` accept shell and JSON forms. `SHELL` replaces the default `["/bin/sh","-c"]`. A standalone RUN heredoc can start with a shebang to select an image interpreter.
 - `USER` applies to subsequent commands and the exported configuration. `LABEL`, `EXPOSE`, `VOLUME` and `STOPSIGNAL` set image metadata. Volume declarations do not create build-time mounts.
-- `MAINTAINER` sets the image author. `HEALTHCHECK` stores runtime probe settings, including `NONE`. `ONBUILD` registers instructions for the next consuming stage or build. Imported triggers execute once, before that stage's own instructions. Health checks, triggers and custom shells use Docker configuration extensions in the OCI config.
+- `MAINTAINER` sets the image author. `HEALTHCHECK` stores runtime probe settings, including `NONE`. `ONBUILD` registers instructions for the next consuming stage or build. Imported triggers execute once, before that stage's own instructions. Triggered copies and bind mounts can reference earlier stages in the consuming Dockerfile. Health checks, triggers and custom shells use Docker configuration extensions in the OCI config.
 
 ### Guest isolation
 
@@ -159,7 +159,7 @@ Use trusted Dockerfiles, bases and caches. Keep secret source files outside the 
 
 ### Caching and OCI export
 
-`--cache-dir` enables content-based reuse for `COPY`, `ADD` and offline `RUN` steps without mounts. Network-enabled and mounted commands always run. Cache hits skip the command and its log output. The cache has no automatic eviction.
+`--cache-dir` enables content-based reuse for `COPY`, `ADD` and offline `RUN` steps without mounts. Network-enabled and mounted commands always run. Cache hits skip the command and its log output. The builder rebuilds entries with truncated headers or mismatched digests. Offline command cache keys include the go-linux version. The cache has no automatic eviction.
 
 The builder imports uncompressed, gzip and zstd OCI layers and writes uncompressed changesets with deletion whiteouts. Each guest command runs in a fresh machine. Filesystem scans exclude runtime mounts and guest network files. Special files and extended attributes remain outside the supported subset.
 
@@ -167,12 +167,14 @@ The builder imports uncompressed, gzip and zstd OCI layers and writes uncompress
 
 `go test ./...` runs offline once Go dependencies are cached. The integration test sources BusyBox from go-linux, imports a local base, builds and reloads the image in a fresh machine, and checks both command output and file deletion. Run `go vet ./...` for static checks.
 
+Run `go test ./internal/builder -run '^$' -bench BenchmarkBuild -benchmem` to measure multi-stage copies, large contexts, warm cache hits and repeated guest commands.
+
 See the [design docs](docs/README.md) for package boundaries and planned work.
 
 ### Optional integration checks
 
 - `go test -tags integration ./internal/builder -run 'Test(SSHForwarding|GitAdd)'` runs local agent and Git fixtures using a Unix socket and loopback networking.
-- `go test -tags buildkit ./internal/builder -run TestBuildKitComparison -v` uses a separately configured `buildctl` and BuildKit daemon. It records the versions and platform and compares the scratch fixture's file contents, permissions, ownership and runtime configuration.
+- `go test -tags buildkit ./internal/builder -run TestBuildKitComparison -v` uses a separately configured `buildctl` and BuildKit daemon. It records the versions and platform and compares file contents, permissions, ownership and runtime configuration for the scratch and ONBUILD fixtures.
 
 ## License
 

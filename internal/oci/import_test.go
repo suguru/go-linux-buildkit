@@ -4,6 +4,8 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -98,5 +100,33 @@ func TestGzipImport(t *testing.T) {
 	}
 	if err = fresh().Import(base.Dir); err == nil {
 		t.Fatal("accepted corrupt blob")
+	}
+}
+
+func TestBatchReadStopsOnCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	l, err := NewWithContext(ctx, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Layer("files", func(tw *tar.Writer) error {
+		for _, name := range []string{"a", "b"} {
+			if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	err = l.ReadFiles([]string{"b", "a"}, func(h *tar.Header, r io.Reader) error {
+		calls++
+		cancel()
+		return nil
+	})
+	if calls != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("read %d files: %v", calls, err)
 	}
 }

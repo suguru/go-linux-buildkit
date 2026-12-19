@@ -34,6 +34,7 @@ type sourceTree struct {
 	root   *os.Root
 	ignore *patternmatcher.PatternMatcher
 	stage  *oci.Layout
+	index  *map[string]byte
 }
 
 func (src sourceTree) entries(ctx context.Context, patterns []string) (map[string]byte, error) {
@@ -44,6 +45,33 @@ func (src sourceTree) entries(ctx context.Context, patterns []string) (map[strin
 	}
 	if len(patterns) == 0 {
 		return entries, nil
+	}
+	// Literal files need no directory walk. Fall back for links and
+	// directories so traversal and ignore semantics stay identical.
+	if len(src.ignore.Patterns()) == 0 && len(patterns) == 1 && patterns[0] != "." && !strings.ContainsAny(patterns[0], "*?[{\\") {
+		name := patterns[0]
+		direct := true
+		for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+			info, err := src.root.Lstat(parent)
+			if err != nil || !info.IsDir() {
+				direct = false
+				break
+			}
+		}
+		if direct {
+			if info, err := src.root.Lstat(name); err == nil && info.Mode().IsRegular() {
+				skip, err := src.ignore.MatchesOrParentMatches(name)
+				if !skip {
+					entries[name] = tar.TypeReg
+				}
+				return entries, err
+			}
+		}
+	}
+	// Reuse the directory listing within this build. Exclusions are
+	// instruction-specific, so only hand out mutable copies.
+	if src.index != nil && *src.index != nil {
+		return maps.Clone(*src.index), nil
 	}
 	err := fs.WalkDir(src.root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -71,10 +99,13 @@ func (src sourceTree) entries(ctx context.Context, patterns []string) (map[strin
 		}
 		return nil
 	})
+	if err == nil && src.index != nil {
+		*src.index = maps.Clone(entries)
+	}
 	return entries, err
 }
 
-func (src sourceTree) read(name string, kind byte, fn func(*tar.Header, io.Reader) error) error {
+func (src sourceTree) read(ctx context.Context, name string, kind byte, fn func(*tar.Header, io.Reader) error) error {
 	if kind == tar.TypeSymlink {
 		if src.stage != nil {
 			h := src.stage.Links[name]
@@ -116,7 +147,7 @@ func (src sourceTree) read(name string, kind byte, fn func(*tar.Header, io.Reade
 	}
 	defer f.Close()
 	h.Size = info.Size()
-	return fn(h, f)
+	return fn(h, cancelReader{ctx, f})
 }
 
 func absolute(wd, p string) string {
@@ -133,6 +164,8 @@ type copier struct {
 	mode      int64
 	symbolic  *mode.Set
 	hardlinks map[string]string
+	pending   map[string]string
+	aliases   []tar.Header
 	uid, gid  int
 }
 
@@ -314,7 +347,7 @@ func (in copyInputs) cachePath(ctx context.Context, cache string, s dockerfile.S
 	if s.Link && s.Chown == "" {
 		parent.DiffIDs = nil
 	}
-	if err := enc.Encode([]any{"copy-v3", s.Exclude, s.Parents, s.Pivots, s.Link, s.Unpack, s.Op, s.Args, s.Chmod, s.Chown, s.Inline, parent, l.Image.Config.WorkingDir, in.matches}); err != nil {
+	if err := enc.Encode([]any{"copy-v4", s.Exclude, s.Parents, s.Pivots, s.Link, s.Unpack, s.Op, s.Args, s.Chmod, s.Chown, s.Inline, parent, l.Image.Config.WorkingDir, in.matches}); err != nil {
 		return "", err
 	}
 	if src.stage != nil {
@@ -346,7 +379,7 @@ func (in copyInputs) cachePath(ctx context.Context, cache string, s dockerfile.S
 			if err := ctx.Err(); err != nil {
 				return "", err
 			}
-			err := src.read(name, in.entries[name], func(header *tar.Header, r io.Reader) error {
+			err := src.read(ctx, name, in.entries[name], func(header *tar.Header, r io.Reader) error {
 				if err := enc.Encode([]any{name, header.Typeflag, header.Linkname, src.identity(name), header.Mode, header.Size, header.ModTime.UnixNano()}); err != nil {
 					return err
 				}
@@ -365,7 +398,7 @@ func (in copyInputs) cachePath(ctx context.Context, cache string, s dockerfile.S
 }
 
 func (in copyInputs) write(ctx context.Context, s dockerfile.Step, src sourceTree, l *oci.Layout, tw *tar.Writer) error {
-	c := copier{tw: tw, paths: maps.Clone(l.Paths), written: map[string]bool{}, mode: -1, uid: -1, hardlinks: map[string]string{}}
+	c := copier{tw: tw, paths: maps.Clone(l.Paths), written: map[string]bool{}, mode: -1, uid: -1, hardlinks: map[string]string{}, pending: map[string]string{}}
 	if s.Link {
 		c.paths = map[string]byte{}
 	}
@@ -417,7 +450,7 @@ func (in copyInputs) write(ctx context.Context, s dockerfile.Step, src sourceTre
 		}
 		if entries[match] == tar.TypeDir {
 			if base != "" && c.paths[base] == 0 {
-				if err := src.read(match, tar.TypeDir, func(h *tar.Header, r io.Reader) error { return c.put(base, h, r) }); err != nil {
+				if err := src.read(ctx, match, tar.TypeDir, func(h *tar.Header, r io.Reader) error { return c.put(base, h, r) }); err != nil {
 					return err
 				}
 			} else if base != "" && c.paths[base] != tar.TypeDir {
@@ -431,7 +464,7 @@ func (in copyInputs) write(ctx context.Context, s dockerfile.Step, src sourceTre
 					return ctx.Err()
 				}
 				target := path.Join(base, strings.TrimPrefix(name, match+"/"))
-				if err := c.copy(src, name, entries[name], target); err != nil {
+				if err := c.copy(ctx, src, name, entries[name], target); err != nil {
 					return err
 				}
 			}
@@ -460,8 +493,21 @@ func (in copyInputs) write(ctx context.Context, s dockerfile.Step, src sourceTre
 				return fmt.Errorf("invalid or excluded link target %q", link)
 			}
 		}
-		if err := c.copy(src, match, entries[match], target); err != nil {
+		if err := c.copy(ctx, src, match, entries[match], target); err != nil {
 			return err
+		}
+	}
+	if len(c.pending) > 0 {
+		err := src.stage.ReadFiles(slices.Collect(maps.Keys(c.pending)), func(h *tar.Header, r io.Reader) error {
+			return c.put(c.pending[h.Name], h, r)
+		})
+		if err != nil {
+			return err
+		}
+		for _, alias := range c.aliases {
+			if err := c.put(alias.Name, &alias, nil); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -475,7 +521,7 @@ func (c *copier) extract(ctx context.Context, root *os.Root, name, dst string) (
 		return false, err
 	}
 	defer f.Close()
-	buf := bufio.NewReader(f)
+	buf := bufio.NewReader(cancelReader{ctx, f})
 	prefix, _ := buf.Peek(6)
 	var r io.Reader = buf
 	if strings.HasPrefix(string(prefix), "\x1f\x8b\x08") {
@@ -500,6 +546,7 @@ func (c *copier) extract(ctx context.Context, root *os.Root, name, dst string) (
 	} else if strings.HasPrefix(string(prefix), "BZh") {
 		r = bzip2.NewReader(buf)
 	}
+	r = cancelReader{ctx, r}
 	tr := tar.NewReader(r)
 	found := false
 	for {
@@ -550,14 +597,35 @@ func (src sourceTree) identity(name string) string {
 	return ""
 }
 
-func (c *copier) copy(src sourceTree, name string, kind byte, target string) error {
+func (c *copier) copy(ctx context.Context, src sourceTree, name string, kind byte, target string) error {
 	if kind == tar.TypeReg || kind == tar.TypeLink {
 		if key := src.identity(name); key != "" {
 			if prev, ok := c.hardlinks[key]; ok {
-				return c.put(target, &tar.Header{Typeflag: tar.TypeLink, Linkname: prev}, nil)
+				h := tar.Header{Name: target, Typeflag: tar.TypeLink, Linkname: prev}
+				if src.stage != nil {
+					c.aliases = append(c.aliases, h)
+					return nil
+				}
+				return c.put(target, &h, nil)
 			}
 			c.hardlinks[key] = target
+			if src.stage != nil {
+				c.pending[name] = target
+				return nil
+			}
 		}
 	}
-	return src.read(name, kind, func(h *tar.Header, r io.Reader) error { return c.put(target, h, r) })
+	return src.read(ctx, name, kind, func(h *tar.Header, r io.Reader) error { return c.put(target, h, r) })
+}
+
+type cancelReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r cancelReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.r.Read(p)
 }

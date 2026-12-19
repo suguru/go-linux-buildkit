@@ -60,6 +60,8 @@ type Options struct {
 	Overrides, Globals Env
 	External           func(string) bool
 	Warnings           io.Writer
+	// Earlier stages visible to an inherited trigger.
+	PriorStages []string
 }
 
 func Parse(data []byte) ([]Step, error) { return Plan(data, Options{}) }
@@ -96,9 +98,14 @@ func Plan(data []byte, opt Options) ([]Step, error) {
 		return nil, fmt.Errorf("Dockerfile: %w", err)
 	}
 	var plan []Step
-	stage := -1
+	stage := len(opt.PriorStages) - 1
 	customShell := false
 	names := map[string]int{}
+	for i, name := range opt.PriorStages {
+		if name != "" {
+			names[name] = i
+		}
+	}
 	lex := shell.NewLex(r.EscapeToken)
 	for _, n := range r.AST.Children {
 		s := Step{Line: n.StartLine, Op: strings.ToUpper(n.Value), Text: n.Original, Stage: stage, Source: -1, escape: r.EscapeToken}
@@ -221,7 +228,7 @@ func Plan(data []byte, opt Options) ([]Step, error) {
 		}
 		plan = append(plan, s)
 	}
-	if stage < 0 {
+	if stage < len(opt.PriorStages) {
 		return nil, fmt.Errorf("Dockerfile: missing FROM")
 	}
 	if err := lint.Error(); err != nil {

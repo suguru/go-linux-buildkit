@@ -17,7 +17,7 @@ import (
 	v1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
-func write(t *testing.T, dir, name string, b []byte) {
+func write(t testing.TB, dir, name string, b []byte) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(dir, name), b, 0755); err != nil {
 		t.Fatal(err)
@@ -36,7 +36,7 @@ func build(t *testing.T, opt Options, recipe string) string {
 }
 
 // Borrow the guest's static BusyBox at test time. No registry or host tools.
-func busybox(t *testing.T) []byte {
+func busybox(t testing.TB) []byte {
 	vm, err := linux.New(linux.Config{})
 	if err != nil {
 		t.Fatal(err)
