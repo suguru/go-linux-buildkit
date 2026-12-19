@@ -3,8 +3,11 @@ package guest
 import (
 	"archive/tar"
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"errors"
 	"io"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -63,7 +66,12 @@ func TestScanExcludesMountTreesAndSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	delete(excluded, "mounted/input")
-	got, err := scan(t.Context(), vm, excluded)
+	f, err := vm.FS(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := scan(t.Context(), f, excluded)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,5 +82,97 @@ func TestScanExcludesMountTreesAndSecrets(t *testing.T) {
 	}
 	if _, ok := got["bin/busybox"]; !ok {
 		t.Fatal("missing regular file")
+	}
+}
+
+// Renaming one of two links leaves the other path's metadata and link count unchanged.
+func TestDiffRetainsLinkToUnchangedSibling(t *testing.T) {
+	data := []byte("same")
+	reg := entry{kind: tar.TypeReg, mode: 0644, size: 4, links: 2, inode: [2]uint64{1, 2}, hash: sha256.Sum256(data)}
+	before := tree{"a": reg, "old": reg}
+	after := tree{"a": reg, "new": reg}
+	f := fstest.MapFS{"a": &fstest.MapFile{Data: data}, "new": &fstest.MapFile{Data: data}}
+	var out bytes.Buffer
+	tw := tar.NewWriter(&out)
+	if err := diff(t.Context(), tw, f, before, after); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&out)
+	for _, name := range []string{".wh.old", "a", "new"} {
+		h, err := tr.Next()
+		if err != nil || h.Name != name {
+			t.Fatalf("want %s, got %v: %v", name, h, err)
+		}
+		if name == "new" && (h.Typeflag != tar.TypeLink || h.Linkname != "a") {
+			t.Fatal(h)
+		}
+	}
+}
+
+func TestCanceledDiffDoesNotWriteWhiteouts(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var out bytes.Buffer
+	err := diff(ctx, tar.NewWriter(&out), fstest.MapFS{}, tree{"gone": {kind: tar.TypeReg}}, tree{})
+	if !errors.Is(err, context.Canceled) || out.Len() != 0 {
+		t.Fatalf("wrote %d bytes, got %v", out.Len(), err)
+	}
+}
+
+func TestDiffRejectsChangedContentDuringCapture(t *testing.T) {
+	f := fstest.MapFS{"file": &fstest.MapFile{Data: []byte("new")}}
+	after := tree{"file": {kind: tar.TypeReg, size: 3, hash: sha256.Sum256([]byte("old"))}}
+	err := diff(t.Context(), tar.NewWriter(io.Discard), f, tree{}, after)
+	if err == nil || !strings.Contains(err.Error(), "file changed during capture") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+type cancelAfterChunk struct {
+	bytes.Buffer
+	cancel context.CancelFunc
+}
+
+func (w *cancelAfterChunk) Write(p []byte) (int, error) {
+	n, err := w.Buffer.Write(p)
+	w.cancel()
+	return n, err
+}
+
+func TestCaptureStopsBetweenChunks(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f := fstest.MapFS{"file": &fstest.MapFile{Data: []byte("abcdefgh")}}
+	dst := &cancelAfterChunk{cancel: cancel}
+	_, err := copyFile(ctx, f, "file", dst, make([]byte, 4))
+	if !errors.Is(err, context.Canceled) || dst.String() != "abcd" {
+		t.Fatalf("copied %q: %v", dst.String(), err)
+	}
+}
+
+func TestDiffDetectsSameSizeRewriteWithUnchangedTimestamp(t *testing.T) {
+	old := entry{kind: tar.TypeReg, size: 3, hash: sha256.Sum256([]byte("old"))}
+	next := old
+	next.hash = sha256.Sum256([]byte("new"))
+	f := fstest.MapFS{"file": &fstest.MapFile{Data: []byte("new")}}
+	var out bytes.Buffer
+	tw := tar.NewWriter(&out)
+	if err := diff(t.Context(), tw, f, tree{"file": old}, tree{"file": next}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&out)
+	h, err := tr.Next()
+	if err != nil || h.Name != "file" {
+		t.Fatal(h, err)
+	}
+	got, err := io.ReadAll(tr)
+	if err != nil || string(got) != "new" {
+		t.Fatal(string(got), err)
 	}
 }

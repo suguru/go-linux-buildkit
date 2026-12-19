@@ -34,6 +34,9 @@ type Options struct {
 }
 
 func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.Writer, tw *tar.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	img, err := oci.Load(dir, oci.Options{CacheDir: cache})
 	if err != nil {
 		return err
@@ -72,9 +75,19 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 			return fmt.Errorf("mount %s at %s: %w", setup.Kind, setup.Path, err)
 		}
 	}
-	before, err := scan(ctx, vm, excluded)
+	// The guest filesystem handle survives KillImagePrograms. Use one
+	// handle for both snapshots and the final layer capture.
+	f, err := vm.FS(ctx)
 	if err != nil {
 		return err
+	}
+	defer f.Close()
+	before, err := scan(ctx, f, excluded)
+	if err != nil {
+		return err
+	}
+	if err := prepareLinks(ctx, f, before); err != nil {
+		return fmt.Errorf("prepare guest hard links: %w", err)
 	}
 	cmd := vm.Command(opt.Args[0], opt.Args[1:]...)
 	cmd.Env = opt.Env
@@ -92,15 +105,10 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 			}
 		}
 	}
-	after, err := scan(ctx, vm, excluded)
+	after, err := scan(ctx, f, excluded)
 	if err != nil {
 		return err
 	}
-	f, err := vm.FS(ctx)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 	return diff(ctx, tw, f, before, after)
 }
 
@@ -153,17 +161,78 @@ func installSecrets(ctx context.Context, vm *linux.Machine, secrets []Secret, ex
 	return nil
 }
 
-func scan(ctx context.Context, vm *linux.Machine, excluded map[string]bool) (tree, error) {
-	f, err := vm.FS(ctx)
-	if err != nil {
-		return nil, err
+// The guest overlay copies up individual lower paths on first write.
+// Link aliases in the writable layer before RUN so writes through any name
+// remain visible through all its siblings. Only touch paths in the scan,
+// which excludes runtime mounts, secrets and guest-managed files.
+func prepareLinks(ctx context.Context, f *linux.FS, before tree) error {
+	groups := map[[2]uint64][]string{}
+	for name, e := range before {
+		if e.links > 1 {
+			groups[e.inode] = append(groups[e.inode], name)
+		}
 	}
-	defer f.Close()
+	parents := map[string]*linux.FileStat{}
+	for _, names := range groups {
+		if len(names) < 2 {
+			continue
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			dir := path.Dir(name)
+			if parents[dir] == nil {
+				info, err := f.Lstat(dir)
+				if err != nil {
+					return err
+				}
+				stat, ok := info.Sys().(*linux.FileStat)
+				if !ok {
+					return fmt.Errorf("missing guest metadata for %s", dir)
+				}
+				parents[dir] = stat
+			}
+		}
+		for _, name := range names[1:] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := f.Remove(name); err != nil {
+				return err
+			}
+			if err := f.Link(names[0], name); err != nil {
+				return err
+			}
+		}
+		info, err := f.Lstat(names[0])
+		if err != nil {
+			return err
+		}
+		stat, ok := info.Sys().(*linux.FileStat)
+		if !ok {
+			return fmt.Errorf("missing guest metadata for %s", names[0])
+		}
+		for _, name := range names {
+			e := before[name]
+			e.inode = [2]uint64{stat.Dev, stat.Ino}
+			e.links = stat.Nlink
+			before[name] = e
+		}
+	}
+	// Relinking must not appear as a directory change in the command's delta.
+	for dir, stat := range parents {
+		if err := f.Chtimes(dir, stat.Atime, stat.Mtime); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func scan(ctx context.Context, f *linux.FS, excluded map[string]bool) (tree, error) {
 	result := tree{}
 	// Hash each inode once per scan, even if many names point at it.
 	hashes := map[[2]uint64][32]byte{}
 	buf := make([]byte, 32*1024)
-	err = fs.WalkDir(f, ".", func(name string, d fs.DirEntry, err error) error {
+	err := fs.WalkDir(f, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
@@ -201,10 +270,12 @@ func scan(ctx context.Context, vm *linux.Machine, excluded map[string]bool) (tre
 			if e.links > 1 {
 				e.inode = [2]uint64{stat.Dev, stat.Ino}
 			}
-			if sum, ok := hashes[e.inode]; ok && e.links > 1 {
+			if e.size == 0 {
+				e.hash = sha256.Sum256(nil)
+			} else if sum, ok := hashes[e.inode]; ok && e.links > 1 {
 				e.hash = sum
 			} else {
-				e.hash, err = copyFile(f, name, io.Discard, buf)
+				e.hash, err = copyFile(ctx, f, name, io.Discard, buf)
 				if e.links > 1 {
 					hashes[e.inode] = e.hash
 				}
@@ -220,7 +291,21 @@ func scan(ctx context.Context, vm *linux.Machine, excluded map[string]bool) (tre
 	})
 	return result, err
 }
-func copyFile(f fs.FS, name string, w io.Writer, buf []byte) ([32]byte, error) {
+
+// Check cancellation between chunks, including when the destination is a hash.
+type captureReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r captureReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
+}
+
+func copyFile(ctx context.Context, f fs.FS, name string, w io.Writer, buf []byte) ([32]byte, error) {
 	var sum [32]byte
 	r, err := f.Open(name)
 	if err != nil {
@@ -228,14 +313,20 @@ func copyFile(f fs.FS, name string, w io.Writer, buf []byte) ([32]byte, error) {
 	}
 	defer r.Close()
 	h := sha256.New()
-	_, err = io.CopyBuffer(io.MultiWriter(w, h), r, buf)
+	_, err = io.CopyBuffer(io.MultiWriter(w, h), captureReader{ctx, r}, buf)
 	copy(sum[:], h.Sum(nil))
 	return sum, err
 }
 
 func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	removed := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(before)) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if removed[path.Dir(name)] {
 			removed[name] = true
 			continue
@@ -249,24 +340,35 @@ func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) erro
 			return err
 		}
 	}
+	// Emit a whole link group if any member changed. A rename can leave
+	// the surviving names and link count unchanged. Re-emitting the group
+	// ensures each tar link points to data already present in this layer.
 	hardlinks := map[[2]uint64]string{}
+	for name, e := range after {
+		if e.links > 1 && before[name] != e {
+			hardlinks[e.inode] = ""
+		}
+	}
 	buf := make([]byte, 32*1024)
 	for _, name := range slices.Sorted(maps.Keys(after)) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		e := after[name]
-		if before[name] == e {
-			continue
-		}
 		if e.links > 1 {
-			if prev, ok := hardlinks[e.inode]; ok {
+			prev, changed := hardlinks[e.inode]
+			if !changed {
+				continue
+			}
+			if prev != "" {
 				e.kind = tar.TypeLink
 				e.target = prev
 				e.size = 0
 			} else {
 				hardlinks[e.inode] = name
 			}
+		} else if before[name] == e {
+			continue
 		}
 		if strings.HasPrefix(path.Base(name), ".wh.") {
 			return fmt.Errorf("reserved name %s", name)
@@ -276,7 +378,7 @@ func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) erro
 			return err
 		}
 		if e.kind == tar.TypeReg {
-			sum, err := copyFile(f, name, tw, buf)
+			sum, err := copyFile(ctx, f, name, tw, buf)
 			if err != nil {
 				return err
 			}
@@ -285,5 +387,5 @@ func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) erro
 			}
 		}
 	}
-	return nil
+	return ctx.Err()
 }

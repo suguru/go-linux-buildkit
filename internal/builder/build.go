@@ -267,7 +267,7 @@ func Build(ctx context.Context, opt Options) (digest.Digest, error) {
 				runOpt.Network = false
 			}
 			if opt.CacheDir != "" && len(s.Mounts) == 0 && !runOpt.Network {
-				key, err := json.Marshal([]any{"linux/arm64-v3", runtimeVersion, id, s.Args, s.Script, env})
+				key, err := json.Marshal([]any{"linux/arm64-v4", runtimeVersion, id, s.Args, s.Script, env})
 				if err != nil {
 					return "", s.Error(err)
 				}
