@@ -11,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"sync"
 
 	linux "github.com/goccy/go-linux"
 )
@@ -28,7 +27,35 @@ const helperPath = "/.go-linux-mount-helper"
 var source []byte
 
 // Compile only the bundled helper, never a file or command from the context.
-var helper = sync.OnceValues(func() ([]byte, error) {
+var helper = cachedHelper(compileHelper)
+
+// Serialize compilation, but let each waiting build honor its own deadline.
+// Only a successful compilation can populate the process-wide cache.
+func cachedHelper(compile func(context.Context) ([]byte, error)) func(context.Context) ([]byte, error) {
+	gate := make(chan struct{}, 1)
+	var binary []byte
+	return func(ctx context.Context) ([]byte, error) {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case gate <- struct{}{}:
+		}
+		defer func() { <-gate }()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if binary == nil {
+			data, err := compile(ctx)
+			if err != nil {
+				return nil, err
+			}
+			binary = data
+		}
+		return binary, nil
+	}
+}
+
+func compileHelper(ctx context.Context) ([]byte, error) {
 	dir, err := os.MkdirTemp("", "go-linux-helper-")
 	if err != nil {
 		return nil, err
@@ -37,14 +64,17 @@ var helper = sync.OnceValues(func() ([]byte, error) {
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), source, 0600); err != nil {
 		return nil, err
 	}
-	cmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", "helper", "main.go")
+	cmd := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", "helper", "main.go")
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GOOS=linux", "GOARCH=arm64", "CGO_ENABLED=0", "GOWORK=off", "GOFLAGS=", "GOTOOLCHAIN=local", "GO111MODULE=off")
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		return nil, fmt.Errorf("compile guest mount helper: %w: %s", err, out)
 	}
 	return os.ReadFile(filepath.Join(dir, "helper"))
-})
+}
 
 func (s Setup) command(vm *linux.Machine, kind string, stderr io.Writer) *linux.Cmd {
 	cmd := vm.Command(helperPath, kind, s.Path, strconv.FormatUint(s.UID, 10), strconv.FormatUint(s.GID, 10), strconv.FormatUint(s.Mode, 10), strconv.FormatInt(s.Size, 10), s.Backup)

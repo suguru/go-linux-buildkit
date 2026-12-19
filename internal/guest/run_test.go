@@ -176,3 +176,28 @@ func TestDiffDetectsSameSizeRewriteWithUnchangedTimestamp(t *testing.T) {
 		t.Fatal(string(got), err)
 	}
 }
+
+func TestSparseDiffOrdersOnlyChangedPaths(t *testing.T) {
+	dir := entry{kind: tar.TypeDir, mode: 0755}
+	link := entry{kind: tar.TypeReg, links: 2, inode: [2]uint64{1, 2}}
+	before := tree{"old": dir, "old/sub": dir, "old/sub/leaf": dir, "gone": dir, "a": link, "b": link, "keep": dir}
+	after := tree{"z": dir, "c": dir, "a": link, "b": link, "keep": dir}
+	var out bytes.Buffer
+	tw := tar.NewWriter(&out)
+	if err := diff(t.Context(), tw, fstest.MapFS{}, before, after); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&out)
+	for _, want := range []string{".wh.gone", ".wh.old", "c", "z"} {
+		h, err := tr.Next()
+		if err != nil || h.Name != want {
+			t.Fatalf("want %q, got %v: %v", want, h, err)
+		}
+	}
+	if h, err := tr.Next(); err != io.EOF {
+		t.Fatalf("unexpected entry %v: %v", h, err)
+	}
+}

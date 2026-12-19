@@ -37,6 +37,13 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if len(opt.Setup) > 0 {
+		data, err := helper(ctx)
+		if err != nil {
+			return err
+		}
+		opt.Secrets = append(opt.Secrets, Secret{Path: helperPath, Data: data, Mode: 0700})
+	}
 	img, err := oci.Load(dir, oci.Options{CacheDir: cache})
 	if err != nil {
 		return err
@@ -54,13 +61,6 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 	excluded := map[string]bool{}
 	for _, m := range opt.Mounts {
 		excluded[strings.TrimPrefix(m.Path, "/")] = true
-	}
-	if len(opt.Setup) > 0 {
-		data, err := helper()
-		if err != nil {
-			return err
-		}
-		opt.Secrets = append(opt.Secrets, Secret{Path: helperPath, Data: data, Mode: 0700})
 	}
 	if len(opt.Secrets) > 0 {
 		if err := installSecrets(ctx, vm, opt.Secrets, excluded); err != nil {
@@ -322,19 +322,23 @@ func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) erro
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	// Sort only the delta. Most guest paths survive a RUN unchanged.
 	removed := map[string]bool{}
-	for _, name := range slices.Sorted(maps.Keys(before)) {
+	for name, old := range before {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if after[name].kind != old.kind {
+			removed[name] = true
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(removed)) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if removed[path.Dir(name)] {
-			removed[name] = true
 			continue
 		}
-		if after[name].kind == before[name].kind {
-			continue
-		}
-		removed[name] = true
 		whiteout := path.Join(path.Dir(name), ".wh."+path.Base(name))
 		if err := tw.WriteHeader(&tar.Header{Name: whiteout, Typeflag: tar.TypeReg}); err != nil {
 			return err
@@ -344,31 +348,42 @@ func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) erro
 	// the surviving names and link count unchanged. Re-emitting the group
 	// ensures each tar link points to data already present in this layer.
 	hardlinks := map[[2]uint64]string{}
+	var changed, unchangedLinks []string
 	for name, e := range after {
-		if e.links > 1 && before[name] != e {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if before[name] == e {
+			if e.links > 1 {
+				unchangedLinks = append(unchangedLinks, name)
+			}
+			continue
+		}
+		changed = append(changed, name)
+		if e.links > 1 {
 			hardlinks[e.inode] = ""
 		}
 	}
-	buf := make([]byte, 32*1024)
-	for _, name := range slices.Sorted(maps.Keys(after)) {
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for _, name := range unchangedLinks {
+		if _, ok := hardlinks[after[name].inode]; ok {
+			changed = append(changed, name)
+		}
+	}
+	slices.Sort(changed)
+	var buf []byte
+	for _, name := range changed {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		e := after[name]
 		if e.links > 1 {
-			prev, changed := hardlinks[e.inode]
-			if !changed {
-				continue
-			}
-			if prev != "" {
+			if prev := hardlinks[e.inode]; prev != "" {
 				e.kind = tar.TypeLink
 				e.target = prev
 				e.size = 0
 			} else {
 				hardlinks[e.inode] = name
 			}
-		} else if before[name] == e {
-			continue
 		}
 		if strings.HasPrefix(path.Base(name), ".wh.") {
 			return fmt.Errorf("reserved name %s", name)
@@ -378,6 +393,9 @@ func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) erro
 			return err
 		}
 		if e.kind == tar.TypeReg {
+			if buf == nil {
+				buf = make([]byte, 32*1024)
+			}
 			sum, err := copyFile(ctx, f, name, tw, buf)
 			if err != nil {
 				return err
