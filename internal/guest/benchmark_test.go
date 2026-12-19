@@ -106,24 +106,35 @@ func benchmarkGuestCapture(b *testing.B, serialize bool) {
 	}
 }
 
-// Both workloads emit at most one header despite the number of paths.
+// Measure small layer deltas over a large set of hard links.
 func BenchmarkGuestDiffMetadata(b *testing.B) {
-	for _, workload := range []string{"RemovedDirectory", "UnchangedLinks"} {
+	for _, workload := range []string{"RemovedDirectory", "UnchangedLinks", "ChangedPair", "RenamedLink"} {
 		b.Run(workload, func(b *testing.B) {
 			before := tree{"lib": {kind: tar.TypeDir}}
+			empty := sha256.Sum256(nil)
 			for i := range 20000 {
 				before[fmt.Sprintf("lib/item-%05d", i)] = entry{
-					kind: tar.TypeReg, links: 2, inode: [2]uint64{1, uint64(i/2 + 1)},
+					kind: tar.TypeReg, hash: empty, links: 2, inode: [2]uint64{1, uint64(i/2 + 1)},
 				}
 			}
 			after := tree{}
-			if workload == "UnchangedLinks" {
+			if workload != "RemovedDirectory" {
 				after = maps.Clone(before)
+			}
+			files := fstest.MapFS{"lib/item-00000": &fstest.MapFile{}}
+			switch workload {
+			case "ChangedPair":
+				e := after["lib/item-00000"]
+				e.mode = 0644
+				after["lib/item-00000"], after["lib/item-00001"] = e, e
+			case "RenamedLink":
+				after["lib/renamed"] = after["lib/item-00001"]
+				delete(after, "lib/item-00001")
 			}
 			b.ReportAllocs()
 			for b.Loop() {
 				tw := tar.NewWriter(io.Discard)
-				if err := new(guestCapture).diff(b.Context(), tw, fstest.MapFS{}, before, after); err != nil {
+				if err := new(guestCapture).diff(b.Context(), tw, files, before, after); err != nil {
 					b.Fatal(err)
 				}
 				if err := tw.Close(); err != nil {

@@ -300,3 +300,47 @@ func TestCapturePreservesMixedFileSizes(t *testing.T) {
 		}
 	}
 }
+
+func TestDiffEmitsAllAffectedLinkGroupsAndReplacedPaths(t *testing.T) {
+	first := entry{kind: tar.TypeReg, links: 3, inode: [2]uint64{1, 1}, hash: sha256.Sum256(nil)}
+	second := first
+	second.inode[1] = 2
+	// The third name of the second group is outside the captured tree.
+	// Swap c and e between groups. Every name survives, but path changes
+	// type and still needs a whiteout before the replacement symlink.
+	before := tree{
+		"a": first, "b": first, "e": first, "c": second, "d": second,
+		"path": {kind: tar.TypeDir},
+	}
+	after := tree{
+		"a": first, "b": first, "c": first, "d": second, "e": second,
+		"path": {kind: tar.TypeSymlink, target: "a"},
+	}
+	files := fstest.MapFS{"a": &fstest.MapFile{}, "d": &fstest.MapFile{}}
+	var out bytes.Buffer
+	tw := tar.NewWriter(&out)
+	if err := new(guestCapture).diff(t.Context(), tw, files, before, after); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&out)
+	for _, want := range []struct {
+		name   string
+		kind   byte
+		target string
+	}{
+		{".wh.path", tar.TypeReg, ""},
+		{"a", tar.TypeReg, ""}, {"b", tar.TypeLink, "a"}, {"c", tar.TypeLink, "a"},
+		{"d", tar.TypeReg, ""}, {"e", tar.TypeLink, "d"}, {"path", tar.TypeSymlink, "a"},
+	} {
+		h, err := tr.Next()
+		if err != nil || h.Name != want.name || h.Typeflag != want.kind || h.Linkname != want.target {
+			t.Fatalf("want %+v, got %v: %v", want, h, err)
+		}
+	}
+	if _, err := tr.Next(); err != io.EOF {
+		t.Fatalf("unexpected trailing entry: %v", err)
+	}
+}

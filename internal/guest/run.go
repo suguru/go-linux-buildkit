@@ -400,56 +400,45 @@ func (s *guestCapture) diff(ctx context.Context, tw layers.LayerWriter, f fs.FS,
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// Sort only the delta. Most guest paths survive a RUN unchanged.
-	var removed []string
-	for name, old := range before {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if after[name].kind == old.kind {
-			continue
-		}
-		// A whiteout for a removed or replaced directory covers its
-		// entire subtree. Skip descendants before collecting and sorting.
-		parent := path.Dir(name)
-		if before[parent].kind == tar.TypeDir && after[parent].kind != tar.TypeDir {
-			continue
-		}
-		removed = append(removed, name)
-	}
-	slices.Sort(removed)
-	for _, name := range removed {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		whiteout := path.Join(path.Dir(name), ".wh."+path.Base(name))
-		if err := tw.WriteHeader(&tar.Header{Name: whiteout, Typeflag: tar.TypeReg}); err != nil {
-			return err
-		}
-	}
 	// Emit a whole link group if any member changed. A rename can leave
 	// the surviving names and link count unchanged. Re-emitting the group
 	// ensures each tar link points to data already present in this layer.
 	hardlinks := map[[2]uint64]string{}
 	var changed []string
-	hasUnchangedLinks := false
+	var missingLinks uint64
+	retained := 0
 	for name, e := range after {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if before[name] == e {
-			if e.links > 1 {
-				hasUnchangedLinks = true
-			}
+		old := before[name]
+		if old.kind == e.kind {
+			retained++
+		}
+		if old == e {
 			continue
 		}
 		changed = append(changed, name)
 		if e.links > 1 {
-			hardlinks[e.inode] = ""
+			// Count each affected inode once, then account for each
+			// name already scheduled for serialization.
+			if _, ok := hardlinks[e.inode]; !ok {
+				hardlinks[e.inode] = ""
+				missingLinks += e.links
+			}
+			missingLinks--
 		}
 	}
-	// Only search for unchanged siblings when a link group changed.
-	if hasUnchangedLinks && len(hardlinks) > 0 {
+	// Counting matching paths also catches replacements and renames
+	// that leave the two trees the same size.
+	if retained < len(before) {
+		if err := writeWhiteouts(ctx, tw, before, after); err != nil {
+			return err
+		}
+	}
+	// Links outside the captured tree can leave a nonzero count
+	// even after every visible sibling has been found.
+	if missingLinks > 0 {
 		for name, e := range after {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -459,6 +448,10 @@ func (s *guestCapture) diff(ctx context.Context, tw layers.LayerWriter, f fs.FS,
 			}
 			if _, ok := hardlinks[e.inode]; ok && before[name] == e {
 				changed = append(changed, name)
+				missingLinks--
+				if missingLinks == 0 {
+					break
+				}
 			}
 		}
 	}
@@ -495,4 +488,35 @@ func (s *guestCapture) diff(ctx context.Context, tw layers.LayerWriter, f fs.FS,
 		}
 	}
 	return ctx.Err()
+}
+
+func writeWhiteouts(ctx context.Context, tw layers.LayerWriter, before, after tree) error {
+	// Sort only the delta. Most guest paths survive a RUN unchanged.
+	var removed []string
+	for name, old := range before {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if after[name].kind == old.kind {
+			continue
+		}
+		// A whiteout for a removed or replaced directory covers its
+		// entire subtree. Skip descendants before collecting and sorting.
+		parent := path.Dir(name)
+		if before[parent].kind == tar.TypeDir && after[parent].kind != tar.TypeDir {
+			continue
+		}
+		removed = append(removed, name)
+	}
+	slices.Sort(removed)
+	for _, name := range removed {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		whiteout := path.Join(path.Dir(name), ".wh."+path.Base(name))
+		if err := tw.WriteHeader(&tar.Header{Name: whiteout, Typeflag: tar.TypeReg}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
