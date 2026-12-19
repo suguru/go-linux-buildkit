@@ -105,3 +105,31 @@ func benchmarkGuestCapture(b *testing.B, serialize bool) {
 		})
 	}
 }
+
+// Both workloads emit at most one header despite the number of paths.
+func BenchmarkGuestDiffMetadata(b *testing.B) {
+	for _, workload := range []string{"RemovedDirectory", "UnchangedLinks"} {
+		b.Run(workload, func(b *testing.B) {
+			before := tree{"lib": {kind: tar.TypeDir}}
+			for i := range 20000 {
+				before[fmt.Sprintf("lib/item-%05d", i)] = entry{
+					kind: tar.TypeReg, links: 2, inode: [2]uint64{1, uint64(i/2 + 1)},
+				}
+			}
+			after := tree{}
+			if workload == "UnchangedLinks" {
+				after = maps.Clone(before)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				tw := tar.NewWriter(io.Discard)
+				if err := new(guestCapture).diff(b.Context(), tw, fstest.MapFS{}, before, after); err != nil {
+					b.Fatal(err)
+				}
+				if err := tw.Close(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}

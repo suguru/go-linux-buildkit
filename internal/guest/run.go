@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -402,21 +401,26 @@ func (s *guestCapture) diff(ctx context.Context, tw layers.LayerWriter, f fs.FS,
 		return err
 	}
 	// Sort only the delta. Most guest paths survive a RUN unchanged.
-	removed := map[string]bool{}
+	var removed []string
 	for name, old := range before {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if after[name].kind != old.kind {
-			removed[name] = true
+		if after[name].kind == old.kind {
+			continue
 		}
+		// A whiteout for a removed or replaced directory covers its
+		// entire subtree. Skip descendants before collecting and sorting.
+		parent := path.Dir(name)
+		if before[parent].kind == tar.TypeDir && after[parent].kind != tar.TypeDir {
+			continue
+		}
+		removed = append(removed, name)
 	}
-	for _, name := range slices.Sorted(maps.Keys(removed)) {
+	slices.Sort(removed)
+	for _, name := range removed {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if removed[path.Dir(name)] {
-			continue
 		}
 		whiteout := path.Join(path.Dir(name), ".wh."+path.Base(name))
 		if err := tw.WriteHeader(&tar.Header{Name: whiteout, Typeflag: tar.TypeReg}); err != nil {
@@ -427,14 +431,15 @@ func (s *guestCapture) diff(ctx context.Context, tw layers.LayerWriter, f fs.FS,
 	// the surviving names and link count unchanged. Re-emitting the group
 	// ensures each tar link points to data already present in this layer.
 	hardlinks := map[[2]uint64]string{}
-	var changed, unchangedLinks []string
+	var changed []string
+	hasUnchangedLinks := false
 	for name, e := range after {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if before[name] == e {
 			if e.links > 1 {
-				unchangedLinks = append(unchangedLinks, name)
+				hasUnchangedLinks = true
 			}
 			continue
 		}
@@ -443,9 +448,18 @@ func (s *guestCapture) diff(ctx context.Context, tw layers.LayerWriter, f fs.FS,
 			hardlinks[e.inode] = ""
 		}
 	}
-	for _, name := range unchangedLinks {
-		if _, ok := hardlinks[after[name].inode]; ok {
-			changed = append(changed, name)
+	// Only search for unchanged siblings when a link group changed.
+	if hasUnchangedLinks && len(hardlinks) > 0 {
+		for name, e := range after {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if e.links <= 1 {
+				continue
+			}
+			if _, ok := hardlinks[e.inode]; ok && before[name] == e {
+				changed = append(changed, name)
+			}
 		}
 	}
 	slices.Sort(changed)

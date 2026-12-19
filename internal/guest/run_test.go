@@ -90,8 +90,10 @@ func TestScanExcludesMountTreesAndSecrets(t *testing.T) {
 func TestDiffRetainsLinkToUnchangedSibling(t *testing.T) {
 	data := []byte("same")
 	reg := entry{kind: tar.TypeReg, mode: 0644, size: 4, links: 2, inode: [2]uint64{1, 2}, hash: sha256.Sum256(data)}
-	before := tree{"a": reg, "old": reg}
-	after := tree{"a": reg, "new": reg}
+	other := reg
+	other.inode = [2]uint64{1, 3}
+	before := tree{"a": reg, "old": reg, "b": other, "c": other}
+	after := tree{"a": reg, "new": reg, "b": other, "c": other}
 	f := fstest.MapFS{"a": &fstest.MapFile{Data: data}, "new": &fstest.MapFile{Data: data}}
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
@@ -181,7 +183,11 @@ func TestDiffDetectsSameSizeRewriteWithUnchangedTimestamp(t *testing.T) {
 func TestSparseDiffOrdersOnlyChangedPaths(t *testing.T) {
 	dir := entry{kind: tar.TypeDir, mode: 0755}
 	link := entry{kind: tar.TypeReg, links: 2, inode: [2]uint64{1, 2}}
-	before := tree{"old": dir, "old/sub": dir, "old/sub/leaf": dir, "gone": dir, "a": link, "b": link, "keep": dir}
+	before := tree{
+		"old": dir, "old/sub": dir, "old/sub/leaf": dir, "gone": dir,
+		"a": link, "b": link, "keep": dir, "keep/drop": dir, "keep/drop/leaf": dir,
+		"keep/file": {kind: tar.TypeReg},
+	}
 	after := tree{"z": dir, "c": dir, "a": link, "b": link, "keep": dir}
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
@@ -192,7 +198,7 @@ func TestSparseDiffOrdersOnlyChangedPaths(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := tar.NewReader(&out)
-	for _, want := range []string{".wh.gone", ".wh.old", "c", "z"} {
+	for _, want := range []string{".wh.gone", "keep/.wh.drop", "keep/.wh.file", ".wh.old", "c", "z"} {
 		h, err := tr.Next()
 		if err != nil || h.Name != want {
 			t.Fatalf("want %q, got %v: %v", want, h, err)
