@@ -29,7 +29,7 @@ func TestPullFromLocalRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := base.Layer("marker", func(tw *tar.Writer) error {
+	if err := base.Layer("marker", func(tw LayerWriter) error {
 		return tw.WriteHeader(&tar.Header{Name: "marker", Typeflag: tar.TypeReg, Mode: 0644})
 	}); err != nil {
 		t.Fatal(err)

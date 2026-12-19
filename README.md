@@ -178,7 +178,7 @@ go run ./cmd/go-linux-buildkit du --cache-dir ./cache
 - **Step results.** COPY, ADD and offline RUN instructions without mounts can reuse layers. The RUN key covers filesystem DiffIDs, user, working directory, environment, resolved command, script, platform and go-linux version. Changing a label alone preserves a hit. Hits skip intermediate OCI serialization, guest execution and command output. The builder rebuilds truncated or damaged result entries. Use `--no-cache` to bypass step results and file hash indexes while retaining cache mounts and registry policy.
 - **Guest capture.** Fresh guests reuse file hashes from verified image layers during the initial scan of ordinary RUN commands. Mounted commands and interpreter scripts use a full baseline scan. All commands still scan the filesystem and check file contents after execution. Runtime mounts and guest network files are excluded. Special files and extended attributes remain outside the supported subset.
 - **Cache management.** `du` reports file counts and logical bytes for step results, file hash indexes and registry data. `go run ./cmd/go-linux-buildkit prune --cache-dir ./cache` deletes these entries, including offline registry images. Both commands exclude mutable cache mounts. Pruning fails while another build holds the cache lock. There is no automatic eviction.
-- **Reproducibility.** Set `--source-date-epoch 1700000000` or export `SOURCE_DATE_EPOCH` for the CLI to fix timestamps in newly generated layers. The flag takes precedence. The Go API accepts a `*time.Time` in `SourceDateEpoch`. Imported layers retain their original bytes. Pin base images and control other sources of variability, such as timestamps written into file contents by guest commands.
+- **Reproducibility.** Set `--source-date-epoch 1700000000` or export `SOURCE_DATE_EPOCH` for the CLI to fix timestamps in newly generated layers. The flag takes precedence. The Go API accepts a `*time.Time` in `SourceDateEpoch`. The builder sets timestamps while streaming new tar entries. With a fixed epoch, changing only a local input file’s modification time preserves its COPY cache hit. Imported layers retain their original bytes. Pin base images and control other sources of variability, such as timestamps written into file contents by guest commands.
 
 ### Progress and parallelism
 
@@ -192,7 +192,7 @@ The Go API provides serialized `Progress` and `StageLog` callbacks. `Progress` r
 
 `go test ./...` runs offline once Go dependencies are cached. The integration test sources BusyBox from go-linux, imports a local base, builds and reloads the image in a fresh machine, and checks both command output and file deletion. Run `go vet ./...` for static checks.
 
-Run `go test ./internal/builder -run '^$' -bench BenchmarkBuild -benchmem` to measure multi-stage copies, large contexts, warm cache hits, large guest filesystems, repeated guest commands and parallel execution.
+Run `go test ./internal/builder -run '^$' -bench 'Benchmark(Build|ReproducibleCopy)' -benchmem` to measure multi-stage copies, large contexts, warm cache hits, large guest filesystems, repeated guest commands, parallel execution, and a 16 MiB reproducible COPY.
 
 See the [design docs](docs/README.md) for package boundaries and planned work.
 
@@ -200,6 +200,7 @@ See the [design docs](docs/README.md) for package boundaries and planned work.
 
 - `go test -tags integration ./internal/builder -run 'Test(SSHForwarding|GitAdd)'` runs local agent and Git fixtures using a Unix socket and loopback networking.
 - `go test -tags buildkit ./internal/builder -run TestBuildKitComparison -v` uses a separately configured `buildctl` and BuildKit daemon. It records the versions and platform and compares file contents, permissions, ownership and runtime configuration for the scratch, ONBUILD and parallel stage fixtures.
+- `go test -tags buildkit ./internal/builder -run TestBuildKitRunComparison -v` also requires a BuildKit worker capable of executing Linux arm64 binaries. It supplies the same BusyBox fixture to both builders and checks deletions, symbolic links, hard-link groups, contents and image configuration.
 
 ## License
 

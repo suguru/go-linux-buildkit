@@ -167,7 +167,7 @@ func absolute(wd, p string) string {
 }
 
 type copier struct {
-	tw        *tar.Writer
+	tw        oci.LayerWriter
 	paths     map[string]byte
 	written   map[string]bool
 	mode      int64
@@ -389,7 +389,12 @@ func (in copyInputs) cachePath(ctx context.Context, cache string, s dockerfile.S
 				return "", err
 			}
 			err := src.read(ctx, name, in.entries[name], func(header *tar.Header, r io.Reader) error {
-				if err := enc.Encode([]any{name, header.Typeflag, header.Linkname, src.identity(name), header.Mode, header.Size, header.ModTime.UnixNano()}); err != nil {
+				mtime := header.ModTime.UnixNano()
+				// The outer cache key already includes the requested epoch.
+				if l.Epoch != nil {
+					mtime = 0
+				}
+				if err := enc.Encode([]any{name, header.Typeflag, header.Linkname, src.identity(name), header.Mode, header.Size, mtime}); err != nil {
 					return err
 				}
 				if r != nil {
@@ -406,7 +411,7 @@ func (in copyInputs) cachePath(ctx context.Context, cache string, s dockerfile.S
 	return filepath.Join(cache, "copies", h.Digest().Encoded()), nil
 }
 
-func (in copyInputs) write(ctx context.Context, s dockerfile.Step, src sourceTree, l *oci.Layout, tw *tar.Writer) error {
+func (in copyInputs) write(ctx context.Context, s dockerfile.Step, src sourceTree, l *oci.Layout, tw oci.LayerWriter) error {
 	c := copier{tw: tw, paths: maps.Clone(l.Paths), written: map[string]bool{}, mode: -1, uid: -1, hardlinks: map[string]string{}, pending: map[string]string{}}
 	if s.Link {
 		c.paths = map[string]byte{}

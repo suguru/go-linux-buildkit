@@ -110,7 +110,7 @@ func TestBatchReadStopsOnCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Layer("files", func(tw *tar.Writer) error {
+	if err := l.Layer("files", func(tw LayerWriter) error {
 		for _, name := range []string{"a", "b"} {
 			if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg}); err != nil {
 				return err

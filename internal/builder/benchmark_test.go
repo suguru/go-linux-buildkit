@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func BenchmarkBuild(b *testing.B) {
@@ -54,5 +55,23 @@ func BenchmarkBuild(b *testing.B) {
 				run()
 			}
 		})
+	}
+}
+
+func BenchmarkReproducibleCopy(b *testing.B) {
+	epoch := time.Unix(1234, 0)
+	opt := Options{Context: b.TempDir(), Output: filepath.Join(b.TempDir(), "out"), SourceDateEpoch: &epoch}
+	write(b, opt.Context, "Dockerfile", []byte("FROM scratch\nCOPY data /data\n"))
+	const size = 16 << 20
+	write(b, opt.Context, "data", make([]byte, size))
+	b.SetBytes(size)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := Build(b.Context(), opt); err != nil {
+			b.Fatal(err)
+		}
+		if err := os.RemoveAll(opt.Output); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

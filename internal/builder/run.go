@@ -105,7 +105,7 @@ func bind(ctx context.Context, src sourceTree, source, temp string) (string, err
 	return dir, nil
 }
 
-func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env, resolver *sources, temp string, layout *oci.Layout, tw *tar.Writer) error {
+func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env, resolver *sources, temp string, layout *oci.Layout, tw oci.LayerWriter) error {
 	cfg := guest.Options{Phase: opt.phase, Args: s.Args, Network: opt.Network}
 	if s.Script != "" {
 		cfg.Secrets = append(cfg.Secrets, guest.Secret{Path: s.Args[0], Data: []byte(s.Script), Mode: 0555})

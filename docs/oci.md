@@ -6,7 +6,7 @@
 
 Read the [OCI layout](https://specs.opencontainers.org/image-spec/image-layout/) directly. Accept one Linux arm64 image manifest with uncompressed, gzip or zstd OCI tar layers. Reject ambiguous selections, unsupported media types, invalid paths and mismatched sizes or digests. Check the config platform and verify each uncompressed layer against its DiffID.
 
-Keep original layer blobs and descriptors in order. Apply them to a logical path index for planning. Preserve inherited configuration, including environment, user, working directory, entrypoint and command. Reject unimplemented build triggers such as ONBUILD. Scratch starts with no layers and an empty configuration.
+Keep original layer blobs and descriptors in order. Apply them to a logical path index for planning. Preserve inherited configuration, including environment, user, working directory, entrypoint and command. Resolve inherited ONBUILD triggers in the consuming stage. Scratch starts with no layers and an empty configuration.
 
 Keep the original blobs separately from the machine's boot image. A merged guest filesystem cannot reconstruct the original compressed bytes or layer boundaries.
 
@@ -14,7 +14,7 @@ Keep the original blobs separately from the machine's boot image. A merged guest
 
 For RUN, walk the guest with `vm.FS(ctx)` before and after execution. Compare these two views to avoid recording boot-time changes. Use slash-separated relative names, inspect links without following them, and skip virtual mounts such as `proc`, `sys` and `dev`. Exclude runtime-injected hosts, hostname and resolver files from the delta. Preserve their underlying base entries. Document writes to those paths as unsupported.
 
-Index type, mode, ownership, modification time, link target and content digest. Stream regular files through a hash and spool changed content to temporary storage. Compare hard-link groups within each scan because inode numbers can change across boots. Fail on unsupported changed file types or metadata that cannot be represented faithfully. Verify these capabilities with the runtime adapter before enabling RUN.
+Index type, mode, ownership, modification time, link target and content digest. Hash regular files and verify changed content again while streaming the layer. Overlayfs can report separate lower and upper inode numbers for two names of a newly linked file. After guest processes stop, check ambiguous link groups by temporarily assigning distinct modification times in the disposable guest. Names sharing an inode observe the same final value. Restore access and modification times before writing the layer. Fail on unsupported file types.
 
 Convert changes into an [OCI changeset](https://specs.opencontainers.org/image-spec/layer/).
 
@@ -29,7 +29,7 @@ Apply whiteouts to lower layers only, including opaque directory markers in impo
 
 ## Assemble and publish
 
-1. Stream each nonempty changeset as an uncompressed tar blob. Compute SHA-256 over the complete stream, including tar padding. Its digest and DiffID coincide. For a compressed base layer, the descriptor hashes stored bytes and the DiffID hashes uncompressed tar bytes.
+1. Stream each nonempty changeset as an uncompressed tar blob. Compute SHA-256 over the complete stream, including tar padding. With a fixed source date epoch, rewrite the timestamps of new entries before the tar writer serializes them. The uncompressed layer digest and DiffID coincide. For a compressed base layer, the descriptor hashes stored bytes and the DiffID hashes uncompressed tar bytes.
 2. Update [image configuration](https://specs.opencontainers.org/image-spec/config/) with the final runtime settings and ordered `rootfs.diff_ids`. Append history for each operation after FROM. Mark metadata-only or unchanged steps with `empty_layer: true` and add no layer. If base history is absent, omit history or synthesize an entry per base layer before appending.
 3. Serialize config once. Hash and store those exact bytes. Build a [manifest](https://specs.opencontainers.org/image-spec/manifest/) with schema version 2, the config descriptor and all layer descriptors in application order. Store it by digest. Each descriptor carries media type, digest and byte size.
 4. Write `oci-layout` with `imageLayoutVersion` set to `1.0.0`, `index.json` with the platform-qualified manifest descriptor, and all reachable blobs under `blobs/sha256/<hex>`. Stage in a sibling directory, verify the graph, then rename into a new destination without replacing existing output.

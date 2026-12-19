@@ -17,7 +17,7 @@ func TestSnapshotFollowsHardLinksAndRecoversCorruption(t *testing.T) {
 		}
 		l.IndexFiles = true
 		l.SnapshotDir = dir
-		if err = l.Layer("base", func(tw *tar.Writer) error {
+		if err = l.Layer("base", func(tw LayerWriter) error {
 			for _, name := range []string{"a", "b"} {
 				if err := tw.WriteHeader(&tar.Header{Name: name, Typeflag: tar.TypeReg, Size: 1}); err != nil {
 					return err

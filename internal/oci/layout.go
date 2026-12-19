@@ -161,13 +161,13 @@ func (l *Layout) store(kind string, write func(io.Writer) error) (v1.Descriptor,
 }
 
 // Layer streams a changeset. Empty changesets only affect image history.
-func (l *Layout) Layer(text string, write func(*tar.Writer) error) error {
+func (l *Layout) Layer(text string, write func(LayerWriter) error) error {
 	return l.CachedLayer(text, "", write)
 }
 
 var errCorruptCache = errors.New("invalid cached layer digest")
 
-func (l *Layout) CachedLayer(text, cache string, write func(*tar.Writer) error) error {
+func (l *Layout) CachedLayer(text, cache string, write func(LayerWriter) error) error {
 	history := v1.History{CreatedBy: text, EmptyLayer: true}
 	if write != nil {
 		var d v1.Descriptor
@@ -204,7 +204,11 @@ func (l *Layout) CachedLayer(text, cache string, write func(*tar.Writer) error) 
 		if !hit {
 			d, err = l.store(v1.MediaTypeImageLayer, func(w io.Writer) error {
 				tw := tar.NewWriter(w)
-				if err := write(tw); err != nil {
+				var dst LayerWriter = tw
+				if l.Epoch != nil {
+					dst = epochWriter{tw, *l.Epoch}
+				}
+				if err := write(dst); err != nil {
 					return err
 				}
 				return tw.Close()
@@ -215,12 +219,6 @@ func (l *Layout) CachedLayer(text, cache string, write func(*tar.Writer) error) 
 		}
 		// An empty tar consists of two 512-byte end blocks.
 		if d.Size > 1024 {
-			if !hit && l.Epoch != nil {
-				d, err = l.normalize(d)
-				if err != nil {
-					return err
-				}
-			}
 			if err := l.apply(d, d.Digest); err != nil {
 				return err
 			}
@@ -294,7 +292,7 @@ func (l *Layout) Save() (digest.Digest, error) {
 }
 
 // Parents creates missing directories, refusing to traverse image symlinks.
-func (l *Layout) Parents(tw *tar.Writer, dir string) error {
+func (l *Layout) Parents(tw LayerWriter, dir string) error {
 	if dir == "." || dir == "" {
 		return nil
 	}

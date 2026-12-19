@@ -18,6 +18,7 @@ import (
 	linux "github.com/goccy/go-linux"
 	guestnet "github.com/goccy/go-linux/net"
 	"github.com/goccy/go-linux/oci"
+	layers "github.com/suguru/go-linux-buildkit/internal/oci"
 )
 
 type Secret struct {
@@ -35,7 +36,7 @@ type Options struct {
 	Setup     []Setup
 }
 
-func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.Writer, tw *tar.Writer) error {
+func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.Writer, tw layers.LayerWriter) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -122,6 +123,9 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 	after, err := scan(ctx, f, excluded, nil)
 	if err != nil {
 		return err
+	}
+	if err := resolveOverlayLinks(ctx, f, after); err != nil {
+		return fmt.Errorf("resolve guest hard links: %w", err)
 	}
 	mark("scan")
 	err = diff(ctx, tw, f, before, after)
@@ -341,7 +345,7 @@ func copyFile(ctx context.Context, f fs.FS, name string, w io.Writer, buf []byte
 	return sum, err
 }
 
-func diff(ctx context.Context, tw *tar.Writer, f fs.FS, before, after tree) error {
+func diff(ctx context.Context, tw layers.LayerWriter, f fs.FS, before, after tree) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}

@@ -2,7 +2,6 @@
 package builder
 
 import (
-	"archive/tar"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -310,12 +309,12 @@ func (resolver *sources) execute(ctx context.Context, steps []dockerfile.Step, s
 			return s.Error(err)
 		}
 		cacheEntry := ""
-		var write func(*tar.Writer) error
+		var write func(oci.LayerWriter) error
 		switch s.Op {
 		case "ARG":
 		case "WORKDIR":
 			cfg.WorkingDir = absolute(cfg.WorkingDir, s.Args[0])
-			write = func(tw *tar.Writer) error { return layout.Parents(tw, strings.TrimPrefix(cfg.WorkingDir, "/")) }
+			write = func(tw oci.LayerWriter) error { return layout.Parents(tw, strings.TrimPrefix(cfg.WorkingDir, "/")) }
 		case "COPY", "ADD":
 			src, err := resolver.get(ctx, s.Source, s.External)
 			if err != nil {
@@ -337,7 +336,7 @@ func (resolver *sources) execute(ctx context.Context, steps []dockerfile.Step, s
 					return s.Error(err)
 				}
 			}
-			write = func(tw *tar.Writer) error { return inputs.write(ctx, s, src, layout, tw) }
+			write = func(tw oci.LayerWriter) error { return inputs.write(ctx, s, src, layout, tw) }
 		case "RUN":
 			// Mounted inputs and network responses are mutable. Never reuse
 			// results from these commands, or persist secret-dependent layers.
@@ -351,13 +350,13 @@ func (resolver *sources) execute(ctx context.Context, steps []dockerfile.Step, s
 				runOpt.Network = false
 			}
 			if opt.CacheDir != "" && !opt.NoCache && len(s.Mounts) == 0 && !runOpt.Network {
-				key, err := json.Marshal([]any{"linux/arm64-v5", runtimeVersion, layout.Image.RootFS, cfg.User, cfg.WorkingDir, cfg.Env, s.Args, s.Script, env})
+				key, err := json.Marshal([]any{"linux/arm64-v6", runtimeVersion, layout.Image.RootFS, cfg.User, cfg.WorkingDir, cfg.Env, s.Args, s.Script, env})
 				if err != nil {
 					return s.Error(err)
 				}
 				cacheEntry = filepath.Join(opt.CacheDir, "runs", digest.FromBytes(key).Encoded())
 			}
-			write = func(tw *tar.Writer) error {
+			write = func(tw oci.LayerWriter) error {
 				startSave := time.Now()
 				if _, err := layout.Save(); err != nil {
 					return err
@@ -377,7 +376,7 @@ func (resolver *sources) execute(ctx context.Context, steps []dockerfile.Step, s
 		cached := cacheEntry != ""
 		if cached {
 			build := write
-			write = func(tw *tar.Writer) error { cached = false; return build(tw) }
+			write = func(tw oci.LayerWriter) error { cached = false; return build(tw) }
 		}
 		// Never persist supplemental indexes for uncached commands with
 		// mutable inputs (including secret and network mounts).
