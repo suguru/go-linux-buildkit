@@ -252,7 +252,7 @@ func scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline f
 	result := tree{}
 	// Hash each inode once per scan, even if many names point at it.
 	hashes := map[[2]uint64][32]byte{}
-	buf := make([]byte, 32*1024)
+	var hasher scanHasher
 	err := fs.WalkDir(f, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -301,7 +301,7 @@ func scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline f
 					e.hash, known = baseline(name, e.size)
 				}
 				if !known {
-					e.hash, err = copyFile(ctx, f, name, io.Discard, buf)
+					e.hash, err = hasher.hashFile(ctx, f, name, e.size)
 				}
 				if e.links > 1 {
 					hashes[e.inode] = e.hash
@@ -317,6 +317,52 @@ func scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline f
 		return err
 	})
 	return result, err
+}
+
+const maxScanBuffer = 128 << 10
+
+// Reuse one buffer for the walk. Small files need one guest read, and
+// larger files share the same bounded scratch space.
+type scanHasher struct{ buf []byte }
+
+// The scan runs before the command or after its processes have stopped.
+// Read exactly the stat size, avoiding a round trip for EOF. Serialization
+// still reads to EOF and verifies the digest of every emitted file.
+func (s *scanHasher) hashFile(ctx context.Context, f fs.FS, name string, size int64) ([32]byte, error) {
+	var sum [32]byte
+	if size < 0 {
+		return sum, fmt.Errorf("invalid size for %s", name)
+	}
+	if err := ctx.Err(); err != nil {
+		return sum, err
+	}
+	file, err := f.Open(name)
+	if err != nil {
+		return sum, err
+	}
+	defer file.Close()
+	if s.buf == nil {
+		s.buf = make([]byte, maxScanBuffer)
+	}
+	r := captureReader{ctx, file}
+	if size <= maxScanBuffer {
+		data := s.buf[:size]
+		if _, err := io.ReadFull(r, data); err != nil {
+			return sum, fmt.Errorf("scan %s: %w", name, err)
+		}
+		return sha256.Sum256(data), nil
+	}
+	h := sha256.New()
+	for size > 0 {
+		chunk := s.buf[:min(maxScanBuffer, size)]
+		if _, err := io.ReadFull(r, chunk); err != nil {
+			return sum, fmt.Errorf("scan %s: %w", name, err)
+		}
+		h.Write(chunk)
+		size -= int64(len(chunk))
+	}
+	h.Sum(sum[:0])
+	return sum, nil
 }
 
 // Check cancellation between chunks, including when the destination is a hash.

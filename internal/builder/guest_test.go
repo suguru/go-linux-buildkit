@@ -70,3 +70,22 @@ RUN echo done > /work`))
 	}
 	file(t, opt.Output, "work", "done\n")
 }
+
+func TestRunDetectsRewriteWithRestoredTimestamp(t *testing.T) {
+	opt := Options{Context: t.TempDir(), CacheDir: t.TempDir()}
+	write(t, opt.Context, "busybox", busybox(t))
+	write(t, opt.Context, "original", []byte("old\n"))
+	out := build(t, opt, `FROM scratch
+COPY busybox /bin/sh
+COPY busybox /bin/touch
+COPY original /reference
+COPY original /value
+RUN echo new > /value && /bin/touch -r /reference /value
+RUN read value < /value && echo "$value" > /observed`)
+	original := file(t, out, "reference", "old\n")
+	changed := file(t, out, "value", "new\n")
+	if !original.ModTime.Equal(changed.ModTime) || original.Size != changed.Size {
+		t.Fatal(original, changed)
+	}
+	file(t, out, "observed", "new\n")
+}

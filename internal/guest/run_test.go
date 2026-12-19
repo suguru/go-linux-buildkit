@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"io/fs"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -199,5 +200,60 @@ func TestSparseDiffOrdersOnlyChangedPaths(t *testing.T) {
 	}
 	if h, err := tr.Next(); err != io.EOF {
 		t.Fatalf("unexpected entry %v: %v", h, err)
+	}
+}
+
+type countedFile struct {
+	fs.File
+	reads     int
+	afterRead func()
+}
+
+func (f *countedFile) Read(p []byte) (int, error) {
+	f.reads++
+	n, err := f.File.Read(p)
+	if f.afterRead != nil {
+		f.afterRead()
+	}
+	return n, err
+}
+func (f *countedFile) Open(string) (fs.File, error) { return f, nil }
+
+func TestScanReadsExactlyTheReportedSize(t *testing.T) {
+	var hasher scanHasher
+	for _, size := range []int{1, maxScanBuffer, maxScanBuffer + 1, 2 * maxScanBuffer, 17} {
+		data := bytes.Repeat([]byte{byte(size)}, size)
+		files := fstest.MapFS{"input": &fstest.MapFile{Data: data}}
+		file, err := files.Open("input")
+		if err != nil {
+			t.Fatal(err)
+		}
+		counted := &countedFile{File: file}
+		got, err := hasher.hashFile(t.Context(), counted, "input", int64(size))
+		if err != nil || got != sha256.Sum256(data) {
+			t.Fatalf("size %d: %x, %v", size, got, err)
+		}
+		if want := (size + maxScanBuffer - 1) / maxScanBuffer; counted.reads != want {
+			t.Fatalf("size %d: got %d reads, want %d", size, counted.reads, want)
+		}
+	}
+}
+
+func TestScanFailsOnTruncatedFileOrCancellation(t *testing.T) {
+	var hasher scanHasher
+	files := fstest.MapFS{"input": &fstest.MapFile{Data: []byte("abc")}}
+	if _, err := hasher.hashFile(t.Context(), files, "input", 4); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("short read: %v", err)
+	}
+	files["input"].Data = make([]byte, maxScanBuffer+1)
+	file, err := files.Open("input")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	counted := &countedFile{File: file, afterRead: cancel}
+	if _, err := hasher.hashFile(ctx, counted, "input", maxScanBuffer+1); !errors.Is(err, context.Canceled) || counted.reads != 1 {
+		t.Fatalf("reads %d, err %v", counted.reads, err)
 	}
 }
