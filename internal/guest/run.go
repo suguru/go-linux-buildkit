@@ -94,7 +94,8 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 	}
 	defer f.Close()
 	mark("setup")
-	before, err := scan(ctx, f, excluded, opt.Baseline)
+	var capture guestCapture
+	before, err := capture.scan(ctx, f, excluded, opt.Baseline)
 	if err != nil {
 		return err
 	}
@@ -120,7 +121,7 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 		}
 	}
 	mark("sync")
-	after, err := scan(ctx, f, excluded, nil)
+	after, err := capture.scan(ctx, f, excluded, nil)
 	if err != nil {
 		return err
 	}
@@ -128,7 +129,7 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 		return fmt.Errorf("resolve guest hard links: %w", err)
 	}
 	mark("scan")
-	err = diff(ctx, tw, f, before, after)
+	err = capture.diff(ctx, tw, f, before, after)
 	mark("serialize")
 	return err
 }
@@ -248,11 +249,10 @@ func prepareLinks(ctx context.Context, f *linux.FS, before tree) error {
 	return nil
 }
 
-func scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline func(string, int64) ([32]byte, bool)) (tree, error) {
+func (s *guestCapture) scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline func(string, int64) ([32]byte, bool)) (tree, error) {
 	result := tree{}
 	// Hash each inode once per scan, even if many names point at it.
 	hashes := map[[2]uint64][32]byte{}
-	var hasher scanHasher
 	err := fs.WalkDir(f, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -301,7 +301,7 @@ func scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline f
 					e.hash, known = baseline(name, e.size)
 				}
 				if !known {
-					e.hash, err = hasher.hashFile(ctx, f, name, e.size)
+					e.hash, err = s.hashFile(ctx, f, name, e.size)
 				}
 				if e.links > 1 {
 					hashes[e.inode] = e.hash
@@ -319,16 +319,24 @@ func scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline f
 	return result, err
 }
 
-const maxScanBuffer = 128 << 10
+// BenchmarkGuestScan and BenchmarkGuestDiff exercise the go-linux transport.
+// A 63 KiB chunk keeps total allocation low for both reads and serialization.
+const captureBufferSize = 63 << 10
 
-// Reuse one buffer for the walk. Small files need one guest read, and
-// larger files share the same bounded scratch space.
-type scanHasher struct{ buf []byte }
+// A RUN shares scratch space across its two scans and layer serialization.
+type guestCapture struct{ buf []byte }
+
+func (s *guestCapture) buffer() []byte {
+	if s.buf == nil {
+		s.buf = make([]byte, captureBufferSize)
+	}
+	return s.buf
+}
 
 // The scan runs before the command or after its processes have stopped.
 // Read exactly the stat size, avoiding a round trip for EOF. Serialization
 // still reads to EOF and verifies the digest of every emitted file.
-func (s *scanHasher) hashFile(ctx context.Context, f fs.FS, name string, size int64) ([32]byte, error) {
+func (s *guestCapture) hashFile(ctx context.Context, f fs.FS, name string, size int64) ([32]byte, error) {
 	var sum [32]byte
 	if size < 0 {
 		return sum, fmt.Errorf("invalid size for %s", name)
@@ -341,12 +349,10 @@ func (s *scanHasher) hashFile(ctx context.Context, f fs.FS, name string, size in
 		return sum, err
 	}
 	defer file.Close()
-	if s.buf == nil {
-		s.buf = make([]byte, maxScanBuffer)
-	}
+	buf := s.buffer()
 	r := captureReader{ctx, file}
-	if size <= maxScanBuffer {
-		data := s.buf[:size]
+	if size <= captureBufferSize {
+		data := buf[:size]
 		if _, err := io.ReadFull(r, data); err != nil {
 			return sum, fmt.Errorf("scan %s: %w", name, err)
 		}
@@ -354,7 +360,7 @@ func (s *scanHasher) hashFile(ctx context.Context, f fs.FS, name string, size in
 	}
 	h := sha256.New()
 	for size > 0 {
-		chunk := s.buf[:min(maxScanBuffer, size)]
+		chunk := buf[:min(captureBufferSize, size)]
 		if _, err := io.ReadFull(r, chunk); err != nil {
 			return sum, fmt.Errorf("scan %s: %w", name, err)
 		}
@@ -387,11 +393,11 @@ func copyFile(ctx context.Context, f fs.FS, name string, w io.Writer, buf []byte
 	defer r.Close()
 	h := sha256.New()
 	_, err = io.CopyBuffer(io.MultiWriter(w, h), captureReader{ctx, r}, buf)
-	copy(sum[:], h.Sum(nil))
+	h.Sum(sum[:0])
 	return sum, err
 }
 
-func diff(ctx context.Context, tw layers.LayerWriter, f fs.FS, before, after tree) error {
+func (s *guestCapture) diff(ctx context.Context, tw layers.LayerWriter, f fs.FS, before, after tree) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -443,7 +449,6 @@ func diff(ctx context.Context, tw layers.LayerWriter, f fs.FS, before, after tre
 		}
 	}
 	slices.Sort(changed)
-	var buf []byte
 	for _, name := range changed {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -466,10 +471,7 @@ func diff(ctx context.Context, tw layers.LayerWriter, f fs.FS, before, after tre
 			return err
 		}
 		if e.kind == tar.TypeReg {
-			if buf == nil {
-				buf = make([]byte, 32*1024)
-			}
-			sum, err := copyFile(ctx, f, name, tw, buf)
+			sum, err := copyFile(ctx, f, name, tw, s.buffer())
 			if err != nil {
 				return err
 			}

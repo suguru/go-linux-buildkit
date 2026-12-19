@@ -23,7 +23,7 @@ func TestDiffReplacesDirectoryAndPreservesLinks(t *testing.T) {
 	after := tree{"a": reg, "b": reg}
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
-	if err := diff(t.Context(), tw, f, before, after); err != nil {
+	if err := new(guestCapture).diff(t.Context(), tw, f, before, after); err != nil {
 		t.Fatal(err)
 	}
 	if err := tw.Close(); err != nil {
@@ -72,7 +72,7 @@ func TestScanExcludesMountTreesAndSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	got, err := scan(t.Context(), f, excluded, nil)
+	got, err := new(guestCapture).scan(t.Context(), f, excluded, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +95,7 @@ func TestDiffRetainsLinkToUnchangedSibling(t *testing.T) {
 	f := fstest.MapFS{"a": &fstest.MapFile{Data: data}, "new": &fstest.MapFile{Data: data}}
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
-	if err := diff(t.Context(), tw, f, before, after); err != nil {
+	if err := new(guestCapture).diff(t.Context(), tw, f, before, after); err != nil {
 		t.Fatal(err)
 	}
 	if err := tw.Close(); err != nil {
@@ -117,7 +117,7 @@ func TestCanceledDiffDoesNotWriteWhiteouts(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var out bytes.Buffer
-	err := diff(ctx, tar.NewWriter(&out), fstest.MapFS{}, tree{"gone": {kind: tar.TypeReg}}, tree{})
+	err := new(guestCapture).diff(ctx, tar.NewWriter(&out), fstest.MapFS{}, tree{"gone": {kind: tar.TypeReg}}, tree{})
 	if !errors.Is(err, context.Canceled) || out.Len() != 0 {
 		t.Fatalf("wrote %d bytes, got %v", out.Len(), err)
 	}
@@ -126,7 +126,7 @@ func TestCanceledDiffDoesNotWriteWhiteouts(t *testing.T) {
 func TestDiffRejectsChangedContentDuringCapture(t *testing.T) {
 	f := fstest.MapFS{"file": &fstest.MapFile{Data: []byte("new")}}
 	after := tree{"file": {kind: tar.TypeReg, size: 3, hash: sha256.Sum256([]byte("old"))}}
-	err := diff(t.Context(), tar.NewWriter(io.Discard), f, tree{}, after)
+	err := new(guestCapture).diff(t.Context(), tar.NewWriter(io.Discard), f, tree{}, after)
 	if err == nil || !strings.Contains(err.Error(), "file changed during capture") {
 		t.Fatalf("got %v", err)
 	}
@@ -161,7 +161,7 @@ func TestDiffDetectsSameSizeRewriteWithUnchangedTimestamp(t *testing.T) {
 	f := fstest.MapFS{"file": &fstest.MapFile{Data: []byte("new")}}
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
-	if err := diff(t.Context(), tw, f, tree{"file": old}, tree{"file": next}); err != nil {
+	if err := new(guestCapture).diff(t.Context(), tw, f, tree{"file": old}, tree{"file": next}); err != nil {
 		t.Fatal(err)
 	}
 	if err := tw.Close(); err != nil {
@@ -185,7 +185,7 @@ func TestSparseDiffOrdersOnlyChangedPaths(t *testing.T) {
 	after := tree{"z": dir, "c": dir, "a": link, "b": link, "keep": dir}
 	var out bytes.Buffer
 	tw := tar.NewWriter(&out)
-	if err := diff(t.Context(), tw, fstest.MapFS{}, before, after); err != nil {
+	if err := new(guestCapture).diff(t.Context(), tw, fstest.MapFS{}, before, after); err != nil {
 		t.Fatal(err)
 	}
 	if err := tw.Close(); err != nil {
@@ -220,8 +220,8 @@ func (f *countedFile) Read(p []byte) (int, error) {
 func (f *countedFile) Open(string) (fs.File, error) { return f, nil }
 
 func TestScanReadsExactlyTheReportedSize(t *testing.T) {
-	var hasher scanHasher
-	for _, size := range []int{1, maxScanBuffer, maxScanBuffer + 1, 2 * maxScanBuffer, 17} {
+	var hasher guestCapture
+	for _, size := range []int{1, captureBufferSize, captureBufferSize + 1, 2 * captureBufferSize, 17} {
 		data := bytes.Repeat([]byte{byte(size)}, size)
 		files := fstest.MapFS{"input": &fstest.MapFile{Data: data}}
 		file, err := files.Open("input")
@@ -233,19 +233,19 @@ func TestScanReadsExactlyTheReportedSize(t *testing.T) {
 		if err != nil || got != sha256.Sum256(data) {
 			t.Fatalf("size %d: %x, %v", size, got, err)
 		}
-		if want := (size + maxScanBuffer - 1) / maxScanBuffer; counted.reads != want {
+		if want := (size + captureBufferSize - 1) / captureBufferSize; counted.reads != want {
 			t.Fatalf("size %d: got %d reads, want %d", size, counted.reads, want)
 		}
 	}
 }
 
 func TestScanFailsOnTruncatedFileOrCancellation(t *testing.T) {
-	var hasher scanHasher
+	var hasher guestCapture
 	files := fstest.MapFS{"input": &fstest.MapFile{Data: []byte("abc")}}
 	if _, err := hasher.hashFile(t.Context(), files, "input", 4); !errors.Is(err, io.ErrUnexpectedEOF) {
 		t.Fatalf("short read: %v", err)
 	}
-	files["input"].Data = make([]byte, maxScanBuffer+1)
+	files["input"].Data = make([]byte, captureBufferSize+1)
 	file, err := files.Open("input")
 	if err != nil {
 		t.Fatal(err)
@@ -253,7 +253,44 @@ func TestScanFailsOnTruncatedFileOrCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	counted := &countedFile{File: file, afterRead: cancel}
-	if _, err := hasher.hashFile(ctx, counted, "input", maxScanBuffer+1); !errors.Is(err, context.Canceled) || counted.reads != 1 {
+	if _, err := hasher.hashFile(ctx, counted, "input", captureBufferSize+1); !errors.Is(err, context.Canceled) || counted.reads != 1 {
 		t.Fatalf("reads %d, err %v", counted.reads, err)
+	}
+}
+
+func TestCapturePreservesMixedFileSizes(t *testing.T) {
+	files := fstest.MapFS{
+		"a-large": &fstest.MapFile{Data: bytes.Repeat([]byte("abcde"), captureBufferSize/2)},
+		"b-small": &fstest.MapFile{Data: []byte("ok")},
+		"c-empty": &fstest.MapFile{},
+	}
+	var capture guestCapture
+	after := tree{}
+	for name, file := range files {
+		size := int64(len(file.Data))
+		sum, err := capture.hashFile(t.Context(), files, name, size)
+		if err != nil {
+			t.Fatal(err)
+		}
+		after[name] = entry{kind: tar.TypeReg, size: size, hash: sum}
+	}
+	var out bytes.Buffer
+	tw := tar.NewWriter(&out)
+	if err := capture.diff(t.Context(), tw, files, nil, after); err != nil {
+		t.Fatal(err)
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tr := tar.NewReader(&out)
+	for _, name := range []string{"a-large", "b-small", "c-empty"} {
+		h, err := tr.Next()
+		if err != nil || h.Name != name {
+			t.Fatalf("want %s, got %v: %v", name, h, err)
+		}
+		got, err := io.ReadAll(tr)
+		if err != nil || !bytes.Equal(got, files[name].Data) {
+			t.Fatalf("invalid contents for %s: %v", name, err)
+		}
 	}
 }

@@ -27,7 +27,7 @@ func BenchmarkSparseDiff(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		tw := tar.NewWriter(io.Discard)
-		if err := diff(b.Context(), tw, f, before, after); err != nil {
+		if err := new(guestCapture).diff(b.Context(), tw, f, before, after); err != nil {
 			b.Fatal(err)
 		}
 		if err := tw.Close(); err != nil {
@@ -37,7 +37,11 @@ func BenchmarkSparseDiff(b *testing.B) {
 }
 
 // Measure post-command capture independently of boot, setup and image export.
-func BenchmarkGuestScan(b *testing.B) {
+func BenchmarkGuestScan(b *testing.B) { benchmarkGuestCapture(b, false) }
+
+func BenchmarkGuestDiff(b *testing.B) { benchmarkGuestCapture(b, true) }
+
+func benchmarkGuestCapture(b *testing.B, serialize bool) {
 	for _, tc := range []struct {
 		name        string
 		count, size int
@@ -76,8 +80,24 @@ func BenchmarkGuestScan(b *testing.B) {
 			}
 			b.ReportAllocs()
 			b.SetBytes(int64(tc.count * tc.size))
+			if serialize {
+				after, err := new(guestCapture).scan(b.Context(), f, excluded, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+				for b.Loop() {
+					tw := tar.NewWriter(io.Discard)
+					if err := new(guestCapture).diff(b.Context(), tw, f, nil, after); err != nil {
+						b.Fatal(err)
+					}
+					if err := tw.Close(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				return
+			}
 			for b.Loop() {
-				got, err := scan(b.Context(), f, excluded, nil)
+				got, err := new(guestCapture).scan(b.Context(), f, excluded, nil)
 				if err != nil || len(got) != tc.count+1 {
 					b.Fatal(len(got), err)
 				}

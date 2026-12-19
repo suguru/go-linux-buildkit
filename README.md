@@ -194,7 +194,7 @@ The Go API provides serialized `Progress` and `StageLog` callbacks. `Progress` r
 
 Run `go test ./internal/builder -run '^$' -bench 'Benchmark(Build|ReproducibleCopy)' -benchmem` to measure multi-stage copies, large contexts, warm cache hits, large guest filesystems, repeated guest commands, parallel execution, and a 16 MiB reproducible COPY.
 
-Run `go test ./internal/guest -run '^$' -bench BenchmarkGuestScan -benchmem` to measure the final filesystem scan in isolation with 1,000 small files or two 8 MiB files. Guest startup, fixture setup and layer export are outside the timed loop.
+Run `go test ./internal/guest -run '^$' -bench 'BenchmarkGuest(Scan|Diff)' -benchmem` to measure the final filesystem scan and tar serialization separately with 1,000 small files or two 8 MiB files. Guest startup, fixture setup and layer export are outside the timed loop.
 
 See the [design docs](docs/README.md) for package boundaries and planned work.
 
