@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/suguru/go-linux-buildkit/internal/dockerfile"
 	"github.com/suguru/go-linux-buildkit/internal/oci"
@@ -14,12 +15,14 @@ import (
 
 // External images are pinned to the first resolution for this build.
 type sources struct {
-	local    sourceTree
-	stages   []*oci.Layout
-	external map[string]sourceTree
-	images   map[string]*oci.Layout
-	opt      Options
-	temp     string
+	indexFiles bool
+	mu         sync.Mutex
+	local      sourceTree
+	stages     []*oci.Layout
+	external   map[string]sourceTree
+	images     map[string]*oci.Layout
+	opt        Options
+	temp       string
 }
 
 func (r *sources) close() {
@@ -37,6 +40,8 @@ func (r *sources) get(ctx context.Context, index int, ref string) (sourceTree, e
 	if ref == "" {
 		return r.local, nil
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if tree, ok := r.external[ref]; ok {
 		return tree, nil
 	}
@@ -51,7 +56,7 @@ func (r *sources) get(ctx context.Context, index int, ref string) (sourceTree, e
 			root.Close()
 			return tree, err
 		}
-		tree = sourceTree{root: root, ignore: ignore, index: new(map[string]byte)}
+		tree = sourceTree{root: root, ignore: ignore, index: new(contextIndex)}
 	} else {
 		layout, err := r.image(ctx, ref)
 		if err != nil {
@@ -71,10 +76,11 @@ func (r *sources) image(ctx context.Context, ref string) (*oci.Layout, error) {
 	if err != nil {
 		return nil, err
 	}
+	r.configureIndex(layout)
 	if dir, ok := r.opt.Bases[ref]; ok {
 		err = layout.Import(dir)
-	} else if r.opt.Pull {
-		err = layout.Pull(ctx, ref)
+	} else if r.opt.Pull || r.opt.Offline {
+		err = layout.Resolve(ctx, ref, r.opt.CacheDir, r.opt.Offline)
 	} else {
 		err = fmt.Errorf("unbound source %q", ref)
 	}
@@ -89,7 +95,7 @@ func (r *sources) image(ctx context.Context, ref string) (*oci.Layout, error) {
 func (o Options) external(ref string) bool {
 	_, base := o.Bases[ref]
 	_, local := o.Contexts[ref]
-	return base || local || o.Pull
+	return base || local || o.Pull || o.Offline
 }
 
 // Re-parse each inherited trigger in the consuming stage. An imported
@@ -113,7 +119,7 @@ func (o Options) triggers(from dockerfile.Step, expressions, prior []string) ([]
 
 // A stage only passes on its own ONBUILD instructions. Expand them in the
 // consuming namespace before marking dependencies, including mount sources.
-func (r *sources) plan(ctx context.Context, steps []dockerfile.Step) ([]dockerfile.Step, [][]int, error) {
+func (r *sources) plan(ctx context.Context, steps []dockerfile.Step) ([][]dockerfile.Step, [][]int, error) {
 	n := steps[len(steps)-1].Stage + 1
 	groups := make([][]dockerfile.Step, n)
 	triggers := make([][]string, n)
@@ -138,7 +144,7 @@ func (r *sources) plan(ctx context.Context, steps []dockerfile.Step) ([]dockerfi
 	}
 	needed := make([]bool, n)
 	needed[selected] = true
-	release := make([][]int, n)
+	deps := make([][]int, n)
 	for i := selected; i >= 0; i-- {
 		if !needed[i] {
 			groups[i] = nil
@@ -149,7 +155,7 @@ func (r *sources) plan(ctx context.Context, steps []dockerfile.Step) ([]dockerfi
 		if from.Source >= 0 {
 			expr = triggers[from.Source]
 		} else if ref := from.Args[0]; ref != "scratch" {
-			if _, ok := r.opt.Bases[ref]; !ok && !r.opt.Pull {
+			if _, ok := r.opt.Bases[ref]; !ok && !r.opt.Pull && !r.opt.Offline {
 				return nil, nil, from.Error(fmt.Errorf("unbound base %q (use --base or --pull)", ref))
 			}
 			base, err := r.image(ctx, ref)
@@ -165,11 +171,11 @@ func (r *sources) plan(ctx context.Context, steps []dockerfile.Step) ([]dockerfi
 			}
 			groups[i] = slices.Insert(groups[i], 1, extra...)
 		}
-		// Walking backwards makes the first reference the last consumer.
+
 		mark := func(index int) {
-			if index >= 0 && !needed[index] {
+			if index >= 0 && !slices.Contains(deps[i], index) {
 				needed[index] = true
-				release[i] = append(release[i], index)
+				deps[i] = append(deps[i], index)
 			}
 		}
 		for _, s := range groups[i] {
@@ -179,5 +185,12 @@ func (r *sources) plan(ctx context.Context, steps []dockerfile.Step) ([]dockerfi
 			}
 		}
 	}
-	return slices.Concat(groups[:selected+1]...), release, nil
+	return groups[:selected+1], deps[:selected+1], nil
+}
+
+func (r *sources) configureIndex(l *oci.Layout) {
+	l.IndexFiles = r.indexFiles
+	if r.opt.CacheDir != "" && !r.opt.NoCache {
+		l.SnapshotDir = filepath.Join(r.opt.CacheDir, "snapshots")
+	}
 }

@@ -55,7 +55,11 @@ func (l *Layout) Import(dir string) error {
 	if json.Unmarshal(raw, &layout) != nil || layout.Version != "1.0.0" {
 		return fmt.Errorf("unsupported OCI layout")
 	}
-	raw, err = root.ReadFile("index.json")
+	return l.importIndex(root, "index.json")
+}
+
+func (l *Layout) importIndex(root *os.Root, index string) error {
+	raw, err := root.ReadFile(index)
 	if err != nil {
 		return err
 	}
@@ -226,6 +230,11 @@ func (l *Layout) apply(d v1.Descriptor, want digest.Digest) error {
 		tr := tar.NewReader(stream)
 		// Whiteouts affect lower layers only, regardless of tar entry ordering.
 		additions := map[string]byte{}
+		files := map[string]fileRef{}
+		var index *snapshot
+		if l.IndexFiles {
+			index = l.snapshot(want)
+		}
 		dirs := map[string]tar.Header{}
 		for {
 			entry, err := tr.Next()
@@ -252,6 +261,13 @@ func (l *Layout) apply(d v1.Descriptor, want digest.Digest) error {
 				l.removeTree(target, opaque)
 			} else {
 				additions[name] = entry.Typeflag
+				if entry.Typeflag == tar.TypeReg && index != nil {
+					sum, err := index.read(tr)
+					if err != nil {
+						return err
+					}
+					files[name] = fileRef{layer: len(l.Layers), name: name, size: entry.Size, hash: sum}
+				}
 				if entry.Typeflag == tar.TypeDir || entry.Typeflag == tar.TypeSymlink || entry.Typeflag == tar.TypeLink {
 					dirs[name] = *entry
 				}
@@ -262,6 +278,9 @@ func (l *Layout) apply(d v1.Descriptor, want digest.Digest) error {
 		}
 		if h.Digest() != want {
 			return fmt.Errorf("layer DiffID mismatch for %s", d.Digest)
+		}
+		if index != nil {
+			index.save()
 		}
 		// Remove lower descendants before applying any additions, independent of map order.
 		for p, kind := range additions {
@@ -282,7 +301,11 @@ func (l *Layout) apply(d v1.Descriptor, want digest.Digest) error {
 				delete(l.Directories, p)
 			}
 			if kind == tar.TypeReg {
-				l.files[p] = fileRef{len(l.Layers), p}
+				if index != nil {
+					l.files[p] = files[p]
+				} else {
+					l.files[p] = fileRef{layer: len(l.Layers), name: p}
+				}
 			} else {
 				delete(l.files, p)
 			}

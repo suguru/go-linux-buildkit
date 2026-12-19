@@ -87,7 +87,9 @@ func (r *sources) addSource(ctx context.Context, s *dockerfile.Step) (sourceTree
 			return empty, err
 		}
 		tree := sourceTree{root: root, ignore: ignore}
+		r.mu.Lock()
 		r.external["\x00"+dir] = tree
+		r.mu.Unlock()
 		return tree, nil
 	}
 	if s.Checksum != "" || s.KeepGit {

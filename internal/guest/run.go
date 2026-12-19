@@ -26,6 +26,8 @@ type Secret struct {
 	Mode fs.FileMode
 }
 type Options struct {
+	Baseline  func(string, int64) ([32]byte, bool)
+	Phase     func(string, time.Duration)
 	Args, Env []string
 	Network   bool
 	Mounts    []linux.Mount
@@ -44,6 +46,13 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 		}
 		opt.Secrets = append(opt.Secrets, Secret{Path: helperPath, Data: data, Mode: 0700})
 	}
+	start := time.Now()
+	mark := func(name string) {
+		if opt.Phase != nil {
+			opt.Phase(name, time.Since(start))
+		}
+		start = time.Now()
+	}
 	img, err := oci.Load(dir, oci.Options{CacheDir: cache})
 	if err != nil {
 		return err
@@ -58,6 +67,7 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 		return err
 	}
 	defer vm.Close()
+	mark("boot")
 	excluded := map[string]bool{}
 	for _, m := range opt.Mounts {
 		excluded[strings.TrimPrefix(m.Path, "/")] = true
@@ -82,13 +92,15 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 		return err
 	}
 	defer f.Close()
-	before, err := scan(ctx, f, excluded)
+	mark("setup")
+	before, err := scan(ctx, f, excluded, opt.Baseline)
 	if err != nil {
 		return err
 	}
 	if err := prepareLinks(ctx, f, before); err != nil {
 		return fmt.Errorf("prepare guest hard links: %w", err)
 	}
+	mark("baseline")
 	cmd := vm.Command(opt.Args[0], opt.Args[1:]...)
 	cmd.Env = opt.Env
 	cmd.Stdout, cmd.Stderr = stdout, stderr
@@ -98,6 +110,7 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 	if err = vm.KillImagePrograms(ctx); err != nil {
 		return err
 	}
+	mark("command")
 	for _, setup := range opt.Setup {
 		if setup.Kind == "cache" {
 			if err := setup.command(vm, "sync", stderr).Run(ctx); err != nil {
@@ -105,11 +118,15 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 			}
 		}
 	}
-	after, err := scan(ctx, f, excluded)
+	mark("sync")
+	after, err := scan(ctx, f, excluded, nil)
 	if err != nil {
 		return err
 	}
-	return diff(ctx, tw, f, before, after)
+	mark("scan")
+	err = diff(ctx, tw, f, before, after)
+	mark("serialize")
+	return err
 }
 
 type entry struct {
@@ -227,7 +244,7 @@ func prepareLinks(ctx context.Context, f *linux.FS, before tree) error {
 	return nil
 }
 
-func scan(ctx context.Context, f *linux.FS, excluded map[string]bool) (tree, error) {
+func scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline func(string, int64) ([32]byte, bool)) (tree, error) {
 	result := tree{}
 	// Hash each inode once per scan, even if many names point at it.
 	hashes := map[[2]uint64][32]byte{}
@@ -275,7 +292,13 @@ func scan(ctx context.Context, f *linux.FS, excluded map[string]bool) (tree, err
 			} else if sum, ok := hashes[e.inode]; ok && e.links > 1 {
 				e.hash = sum
 			} else {
-				e.hash, err = copyFile(ctx, f, name, io.Discard, buf)
+				known := false
+				if baseline != nil {
+					e.hash, known = baseline(name, e.size)
+				}
+				if !known {
+					e.hash, err = copyFile(ctx, f, name, io.Discard, buf)
+				}
 				if e.links > 1 {
 					hashes[e.inode] = e.hash
 				}

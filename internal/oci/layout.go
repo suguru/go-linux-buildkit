@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	dockerspec "github.com/moby/docker-image-spec/specs-go/v1"
 	"github.com/opencontainers/go-digest"
@@ -24,6 +25,8 @@ import (
 // A hard link keeps the original data even when a later layer replaces
 // or deletes the path that supplied it.
 type fileRef struct {
+	hash  [32]byte
+	size  int64
 	layer int
 	name  string
 }
@@ -37,6 +40,9 @@ func (l *Layout) FileIdentity(name string) string {
 }
 
 type Layout struct {
+	IndexFiles  bool
+	SnapshotDir string
+	Epoch       *time.Time
 	ctx         context.Context
 	Dir         string
 	Image       v1.Image
@@ -209,6 +215,12 @@ func (l *Layout) CachedLayer(text, cache string, write func(*tar.Writer) error) 
 		}
 		// An empty tar consists of two 512-byte end blocks.
 		if d.Size > 1024 {
+			if !hit && l.Epoch != nil {
+				d, err = l.normalize(d)
+				if err != nil {
+					return err
+				}
+			}
 			if err := l.apply(d, d.Digest); err != nil {
 				return err
 			}

@@ -8,7 +8,7 @@ import (
 )
 
 func BenchmarkBuild(b *testing.B) {
-	for _, kind := range []string{"StageCopy", "Context", "WarmCache", "RepeatedRun"} {
+	for _, kind := range []string{"StageCopy", "Context", "WarmCache", "RepeatedRun", "WarmRun", "LargeRun", "Parallel"} {
 		b.Run(kind, func(b *testing.B) {
 			opt := Options{Context: b.TempDir(), Output: filepath.Join(b.TempDir(), "out")}
 			recipe := "FROM scratch\nCOPY f000 /one\nCOPY f001 /two\nCOPY f002 /three\n"
@@ -19,7 +19,18 @@ func BenchmarkBuild(b *testing.B) {
 				recipe = "FROM scratch AS src\nCOPY . /src/\nFROM scratch\nCOPY --from=src /src /out/"
 			case "WarmCache":
 				opt.CacheDir = b.TempDir()
-			case "RepeatedRun":
+			case "Parallel":
+				count = 0
+				opt.Jobs = 2
+				recipe = "FROM scratch AS base\nCOPY busybox /bin/sh\nFROM base AS a\nRUN echo a >/a\nFROM base AS b\nRUN echo b >/b\nFROM scratch\nCOPY --from=a /a /a\nCOPY --from=b /b /b"
+				write(b, opt.Context, "busybox", busybox(b))
+			case "LargeRun":
+				recipe = "FROM scratch\nCOPY busybox /bin/sh\nCOPY f* /data/\nRUN :"
+				write(b, opt.Context, "busybox", busybox(b))
+			case "RepeatedRun", "WarmRun":
+				if kind == "WarmRun" {
+					opt.CacheDir = b.TempDir()
+				}
 				count = 0
 				recipe = "FROM scratch\nCOPY busybox /bin/sh\nRUN echo one >/one\nRUN echo two >/two"
 				write(b, opt.Context, "busybox", busybox(b))
@@ -36,7 +47,7 @@ func BenchmarkBuild(b *testing.B) {
 					b.Fatal(err)
 				}
 			}
-			if kind == "WarmCache" {
+			if opt.CacheDir != "" {
 				run()
 			}
 			for b.Loop() {

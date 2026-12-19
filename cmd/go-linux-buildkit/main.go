@@ -2,17 +2,45 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
+	"time"
 
 	buildkit "github.com/suguru/go-linux-buildkit"
+	"github.com/suguru/go-linux-buildkit/internal/cache"
 )
 
 func main() {
+	if len(os.Args) > 1 && (os.Args[1] == "du" || os.Args[1] == "prune") {
+		fs := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
+		dir := fs.String("cache-dir", "", "trusted cache directory")
+		fs.Parse(os.Args[2:])
+		if *dir == "" || fs.NArg() != 0 {
+			fs.Usage()
+			os.Exit(2)
+		}
+		usage, err := cache.Inspect(*dir, os.Args[1] == "prune")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		for _, u := range usage {
+			fmt.Printf("%s\t%d files\t%d bytes\n", u.Kind, u.Files, u.Bytes)
+		}
+		return
+	}
 	opt := buildkit.Options{Bases: map[string]string{}, Stdout: os.Stdout, Stderr: os.Stderr}
+	flag.IntVar(&opt.Jobs, "jobs", 1, "maximum concurrent stages")
+	flag.BoolVar(&opt.Offline, "offline", false, "use cached registry images without network access")
+	flag.BoolVar(&opt.NoCache, "no-cache", false, "bypass step result caches")
+	progress := flag.String("progress", "quiet", "quiet, plain or json")
+	profile := flag.Bool("profile", false, "report per-phase guest timings")
+	epoch := flag.String("source-date-epoch", os.Getenv("SOURCE_DATE_EPOCH"), "timestamp for new layer entries (Unix seconds)")
 	opt.Contexts = map[string]string{}
 	opt.SSH = map[string]string{}
 	flag.BoolVar(&opt.AllowRemote, "allow-remote", false, "allow remote ADD sources")
@@ -66,6 +94,7 @@ func main() {
 	})
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: go-linux-buildkit build [options] --output path context")
+		fmt.Fprintln(os.Stderr, "       go-linux-buildkit du|prune --cache-dir path")
 		flag.PrintDefaults()
 	}
 	if len(os.Args) < 2 || os.Args[1] != "build" {
@@ -80,13 +109,60 @@ func main() {
 		flag.Usage()
 		os.Exit(2)
 	}
+	if opt.Jobs < 1 || (*progress != "quiet" && *progress != "plain" && *progress != "json") {
+		fmt.Fprintln(os.Stderr, "expected positive --jobs and --progress=quiet|plain|json")
+		os.Exit(2)
+	}
+	if *epoch != "" {
+		seconds, err := strconv.ParseInt(*epoch, 10, 64)
+		if err != nil || seconds < 0 {
+			fmt.Fprintln(os.Stderr, "invalid source date epoch")
+			os.Exit(2)
+		}
+		t := time.Unix(seconds, 0).UTC()
+		opt.SourceDateEpoch = &t
+	}
+	if *profile || *progress != "quiet" {
+		enc := json.NewEncoder(os.Stderr)
+		if *progress == "json" {
+			opt.Stderr = jsonLog{enc}
+			opt.StageLog = func(stage int, stream string, p []byte) {
+				_ = enc.Encode(map[string]any{"stage": stage, "stream": stream, "log": string(p)})
+			}
+		} else if opt.Jobs > 1 {
+			opt.StageLog = func(stage int, stream string, p []byte) { fmt.Fprintf(os.Stderr, "[stage %d %s] %s", stage, stream, p) }
+		}
+		opt.Progress = func(e buildkit.Event) {
+			if e.Phase != "step" && !*profile {
+				return
+			}
+			if *progress == "json" {
+				_ = enc.Encode(e)
+				return
+			}
+			status := ""
+			if e.Cached {
+				status = " CACHED"
+			}
+			fmt.Fprintf(os.Stderr, "[stage %d line %d] %s %s%s %s\n", e.Stage, e.Line, e.Op, e.Phase, status, e.Duration.Round(time.Microsecond))
+		}
+	}
 	opt.ContextDir = flag.Arg(0)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	result, err := buildkit.Build(ctx, opt)
 	stop()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		fmt.Fprintln(opt.Stderr, err)
 		os.Exit(1)
 	}
 	fmt.Println(result.ManifestDigest)
+}
+
+type jsonLog struct{ enc *json.Encoder }
+
+func (w jsonLog) Write(p []byte) (int, error) {
+	if err := w.enc.Encode(map[string]string{"log": string(p)}); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/bmatcuk/doublestar/v4"
@@ -30,14 +31,22 @@ import (
 	"github.com/suguru/go-linux-buildkit/internal/oci"
 )
 
+type contextIndex struct {
+	sync.Mutex
+	entries map[string]byte
+}
 type sourceTree struct {
 	root   *os.Root
 	ignore *patternmatcher.PatternMatcher
 	stage  *oci.Layout
-	index  *map[string]byte
+	index  *contextIndex
 }
 
 func (src sourceTree) entries(ctx context.Context, patterns []string) (map[string]byte, error) {
+	if src.index != nil {
+		src.index.Lock()
+		defer src.index.Unlock()
+	}
 	entries := map[string]byte{".": tar.TypeDir}
 	if src.stage != nil {
 		maps.Copy(entries, src.stage.Paths)
@@ -70,8 +79,8 @@ func (src sourceTree) entries(ctx context.Context, patterns []string) (map[strin
 	}
 	// Reuse the directory listing within this build. Exclusions are
 	// instruction-specific, so only hand out mutable copies.
-	if src.index != nil && *src.index != nil {
-		return maps.Clone(*src.index), nil
+	if src.index != nil && src.index.entries != nil {
+		return maps.Clone(src.index.entries), nil
 	}
 	err := fs.WalkDir(src.root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -100,7 +109,7 @@ func (src sourceTree) entries(ctx context.Context, patterns []string) (map[strin
 		return nil
 	})
 	if err == nil && src.index != nil {
-		*src.index = maps.Clone(entries)
+		src.index.entries = maps.Clone(entries)
 	}
 	return entries, err
 }

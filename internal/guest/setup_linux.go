@@ -97,12 +97,8 @@ func main() {
 	uid, gid, mode := number(os.Args[3]), number(os.Args[4]), os.FileMode(number(os.Args[5]))
 	size, backup := os.Args[6], os.Args[7]
 	if kind == "sync" {
-		entries, err := os.ReadDir(backup)
-		check(err)
-		for _, e := range entries {
-			check(os.RemoveAll(filepath.Join(backup, e.Name())))
-		}
-		check(copyTree(target, backup, -1, -1))
+		// The host publishes this separate tree only after successful capture.
+		check(copyTree(target, backup+"-next", -1, -1))
 		return
 	}
 	check(os.MkdirAll(filepath.Dir(target), 0755))

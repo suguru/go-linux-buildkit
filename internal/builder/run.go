@@ -18,6 +18,7 @@ import (
 	"github.com/opencontainers/go-digest"
 	"github.com/suguru/go-linux-buildkit/internal/dockerfile"
 	"github.com/suguru/go-linux-buildkit/internal/guest"
+	"github.com/suguru/go-linux-buildkit/internal/oci"
 )
 
 // Stage bind inputs in a private directory so ignored files and host
@@ -104,8 +105,8 @@ func bind(ctx context.Context, src sourceTree, source, temp string) (string, err
 	return dir, nil
 }
 
-func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env, resolver *sources, temp, dir string, tw *tar.Writer) error {
-	cfg := guest.Options{Args: s.Args, Network: opt.Network}
+func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env, resolver *sources, temp string, layout *oci.Layout, tw *tar.Writer) error {
+	cfg := guest.Options{Phase: opt.phase, Args: s.Args, Network: opt.Network}
 	if s.Script != "" {
 		cfg.Secrets = append(cfg.Secrets, guest.Secret{Path: s.Args[0], Data: []byte(s.Script), Mode: 0555})
 	}
@@ -115,14 +116,25 @@ func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env
 	}
 	targets := []string{}
 	// Acquire every locked cache in the same order across concurrent builds.
+	type update struct{ host, staged string }
+	var updates []update
 	var locks []string
+	exclusive := map[string]bool{}
 	for _, m := range s.Mounts {
-		if m.CacheSharing == "locked" {
+		if m.Type == "cache" {
 			id := m.CacheID
 			if id == "" {
 				id = m.Target
 			}
-			locks = append(locks, filepath.Join(cache, "mounts", digest.FromString(id).Encoded()+".lock"))
+			root := cache
+			if m.CacheSharing == "private" {
+				root = filepath.Join(temp, "private")
+			}
+			name := filepath.Join(root, "mounts", digest.FromString(id).Encoded()+".lock")
+			locks = append(locks, name)
+			if m.CacheSharing == "locked" || m.UID != nil || m.GID != nil || m.Mode != nil {
+				exclusive[name] = true
+			}
 		}
 	}
 	slices.Sort(locks)
@@ -135,8 +147,12 @@ func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env
 			return err
 		}
 		defer lock.Close()
+		mode := syscall.LOCK_SH
+		if exclusive[name] {
+			mode = syscall.LOCK_EX
+		}
 		for {
-			err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			err = syscall.Flock(int(lock.Fd()), mode|syscall.LOCK_NB)
 			if err == nil {
 				break
 			}
@@ -194,6 +210,7 @@ func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env
 		}
 		targets = append(targets, target)
 		var host string
+		readOnly := m.ReadOnly
 		attr := guest.Setup{Path: target, Kind: string(m.Type), Size: m.SizeLimit}
 		if m.UID != nil {
 			attr.UID = *m.UID
@@ -287,6 +304,19 @@ func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env
 				attr.Backup = fmt.Sprintf("/.go-linux-cache-%d", i)
 				cfg.Setup = append(cfg.Setup, attr)
 				target = attr.Backup
+				readOnly = true
+				staged, err := os.MkdirTemp(filepath.Dir(host), "pending-")
+				if err != nil {
+					return err
+				}
+				defer os.RemoveAll(staged)
+				share, err := linux.OpenHostDir(staged)
+				if err != nil {
+					return err
+				}
+				defer share.Close()
+				cfg.Mounts = append(cfg.Mounts, linux.Mount{Path: target + "-next", FS: share})
+				updates = append(updates, update{host, staged})
 			}
 		case "bind":
 			var err error
@@ -302,8 +332,22 @@ func run(ctx context.Context, opt Options, s dockerfile.Step, env dockerfile.Env
 			return err
 		}
 		defer share.Close()
-		cfg.Mounts = append(cfg.Mounts, linux.Mount{Path: target, FS: share, ReadOnly: m.ReadOnly})
+		cfg.Mounts = append(cfg.Mounts, linux.Mount{Path: target, FS: share, ReadOnly: readOnly})
 	}
 	cfg.Env = env.List()
-	return guest.Run(ctx, dir, filepath.Join(temp, "images"), cfg, opt.Stdout, opt.Stderr, tw)
+	if len(s.Mounts) == 0 && s.Script == "" {
+		cfg.Baseline = layout.FileHash
+	}
+	if err := guest.Run(ctx, layout.Dir, filepath.Join(temp, fmt.Sprintf("images-%d", s.Stage)), cfg, opt.Stdout, opt.Stderr, tw); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, u := range updates {
+		if err := exchangeCache(u.host, u.staged); err != nil {
+			return fmt.Errorf("publish cache mount: %w", err)
+		}
+	}
+	return nil
 }

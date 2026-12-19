@@ -87,6 +87,11 @@ The default build uses local inputs and keeps guest networking off. The CLI and 
 | CLI | Go option | Effect |
 | --- | --- | --- |
 | `--base name=path` | `Bases` | Bind a base to a local OCI layout. Local bindings take precedence over pulls. |
+| `--jobs N` | `Jobs` | Limit parallel stages (default 1). |
+| `--offline` | `Offline` | Use cached registry references with network options disabled. |
+| `--no-cache` | `NoCache` | Bypass step result caching. |
+| `--progress quiet\|plain\|json`, `--profile` | `Progress`, `StageLog` | Report timing, cache hits and stage output. |
+| `--source-date-epoch seconds` | `SourceDateEpoch` | Set modification times for new layer entries. |
 | `--target name` | `Target` | Export a named stage. |
 | `--build-arg NAME=value` | `BuildArgs` | Override a declared build argument. |
 | `--pull` | `Pull` | Allow anonymous registry pulls for unbound bases and copy or mount sources, selecting Linux arm64. |
@@ -151,7 +156,7 @@ RUN --mount=type=bind,from=build,source=/dist,target=/in ls /in
 RUN --mount=type=ssh,required test -S "$SSH_AUTH_SOCK"
 ```
 
-The host Go toolchain compiles a bundled Linux arm64 helper on demand for tmpfs, SSH and custom mount ownership. The guest uses this helper to set up mounts before filesystem capture. Custom cache ownership uses a writable tmpfs copy synchronized back after success and supports regular files and directories. Secret files use new paths in the disposable guest, or `env=NAME` to supply an environment variable. Mount contents are excluded from exported layers.
+The host Go toolchain compiles a bundled Linux arm64 helper on demand for tmpfs, SSH and custom mount ownership. The guest uses this helper to set up mounts before filesystem capture. Custom cache ownership uses a writable tmpfs copy and supports regular files and directories. Each such mount takes an exclusive lock. The helper copies changes into a separate directory and the host exchanges it with the previous directory after successful guest capture. This requires a filesystem supporting atomic directory exchange on Linux or macOS. Each mount commits independently. Ordinary writable cache mounts remain live during the command. Secret files use new paths in the disposable guest, or `env=NAME` to supply an environment variable. Mount contents are excluded from exported layers.
 
 Supply `--ssh default="$SSH_AUTH_SOCK"` only to trusted builds. The forwarded agent can list identities and sign data for guest processes. It cannot add or remove keys.
 
@@ -159,22 +164,42 @@ Use trusted Dockerfiles, bases and caches. Keep secret source files outside the 
 
 ### Caching and OCI export
 
-`--cache-dir` enables content-based reuse for `COPY`, `ADD` and offline `RUN` steps without mounts. Network-enabled and mounted commands always run. Cache hits skip the command and its log output. The builder rebuilds entries with truncated headers or mismatched digests. Offline command cache keys include the go-linux version. The cache has no automatic eviction.
+Use a dedicated, trusted cache directory outside every build context. The first build below refreshes the registry reference. The second resolves the last cached reference locally. Both commands require a new output path.
 
-The builder imports uncompressed, gzip and zstd OCI layers and writes uncompressed changesets with deletion whiteouts. Each guest command runs in a fresh machine. Filesystem scans exclude runtime mounts and guest network files. Special files and extended attributes remain outside the supported subset.
+```sh
+go run ./cmd/go-linux-buildkit build --pull --jobs 2 --progress plain \
+  --cache-dir ./cache --output ./first ./context
+go run ./cmd/go-linux-buildkit build --offline --profile --progress json \
+  --cache-dir ./cache --output ./second ./context 2>events.jsonl
+go run ./cmd/go-linux-buildkit du --cache-dir ./cache
+```
+
+- **Registry images.** With `--pull`, the builder checks the registry for each distinct reference once per build. It shares verified layer blobs across references and downloads missing or damaged layers. Local bindings take precedence. With `--offline`, a missing or corrupt cached image fails the build. Tags may be stale until refreshed. Offline mode requires `--cache-dir` and rejects `--pull`, `--allow-remote` and `--network`.
+- **Step results.** COPY, ADD and offline RUN instructions without mounts can reuse layers. The RUN key covers filesystem DiffIDs, user, working directory, environment, resolved command, script, platform and go-linux version. Changing a label alone preserves a hit. Hits skip intermediate OCI serialization, guest execution and command output. The builder rebuilds truncated or damaged result entries. Use `--no-cache` to bypass step results and file hash indexes while retaining cache mounts and registry policy.
+- **Guest capture.** Fresh guests reuse file hashes from verified image layers during the initial scan of ordinary RUN commands. Mounted commands and interpreter scripts use a full baseline scan. All commands still scan the filesystem and check file contents after execution. Runtime mounts and guest network files are excluded. Special files and extended attributes remain outside the supported subset.
+- **Cache management.** `du` reports file counts and logical bytes for step results, file hash indexes and registry data. `go run ./cmd/go-linux-buildkit prune --cache-dir ./cache` deletes these entries, including offline registry images. Both commands exclude mutable cache mounts. Pruning fails while another build holds the cache lock. There is no automatic eviction.
+- **Reproducibility.** Set `--source-date-epoch 1700000000` or export `SOURCE_DATE_EPOCH` for the CLI to fix timestamps in newly generated layers. The flag takes precedence. The Go API accepts a `*time.Time` in `SourceDateEpoch`. Imported layers retain their original bytes. Pin base images and control other sources of variability, such as timestamps written into file contents by guest commands.
+
+### Progress and parallelism
+
+`--jobs` limits concurrent stages and defaults to one. Stages wait for their base, copy and mount dependencies, including inherited ONBUILD triggers. A stage failure cancels its siblings. The builder publishes only the selected output after all required stages succeed. Independent stages can finish in any order. Use locked mounts for shared mutable data that needs serialization.
+
+`--progress plain` prints stage numbers, Dockerfile lines, durations and cache hits on stderr. With parallel plain output, command logs include stage and stream labels. `--progress json` writes newline-delimited JSON on stderr and keeps stdout for the manifest digest. Log records contain command output, which may include sensitive values. `--profile` adds wall times for intermediate serialization, guest startup, setup, baseline capture, command execution, cache sync, final scan and diff serialization. Phase timings are included in step totals. Stage numbers start at zero.
+
+The Go API provides serialized `Progress` and `StageLog` callbacks. `Progress` receives all phases. `StageLog` replaces the standard RUN output writers when set. Copy log bytes before retaining them.
 
 ## Verify
 
 `go test ./...` runs offline once Go dependencies are cached. The integration test sources BusyBox from go-linux, imports a local base, builds and reloads the image in a fresh machine, and checks both command output and file deletion. Run `go vet ./...` for static checks.
 
-Run `go test ./internal/builder -run '^$' -bench BenchmarkBuild -benchmem` to measure multi-stage copies, large contexts, warm cache hits and repeated guest commands.
+Run `go test ./internal/builder -run '^$' -bench BenchmarkBuild -benchmem` to measure multi-stage copies, large contexts, warm cache hits, large guest filesystems, repeated guest commands and parallel execution.
 
 See the [design docs](docs/README.md) for package boundaries and planned work.
 
 ### Optional integration checks
 
 - `go test -tags integration ./internal/builder -run 'Test(SSHForwarding|GitAdd)'` runs local agent and Git fixtures using a Unix socket and loopback networking.
-- `go test -tags buildkit ./internal/builder -run TestBuildKitComparison -v` uses a separately configured `buildctl` and BuildKit daemon. It records the versions and platform and compares file contents, permissions, ownership and runtime configuration for the scratch and ONBUILD fixtures.
+- `go test -tags buildkit ./internal/builder -run TestBuildKitComparison -v` uses a separately configured `buildctl` and BuildKit daemon. It records the versions and platform and compares file contents, permissions, ownership and runtime configuration for the scratch, ONBUILD and parallel stage fixtures.
 
 ## License
 

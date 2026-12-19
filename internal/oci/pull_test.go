@@ -46,6 +46,7 @@ func TestPullFromLocalRegistry(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal(err)
 	}
+	layers := 0
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v2/":
@@ -57,6 +58,7 @@ func TestPullFromLocalRegistry(t *testing.T) {
 		case "/v2/example/blobs/" + manifest.Config.Digest.String():
 			http.ServeFile(w, r, filepath.Join(base.Dir, blob(manifest.Config.Digest)))
 		case "/v2/example/blobs/" + manifest.Layers[0].Digest.String():
+			layers++
 			http.ServeFile(w, r, filepath.Join(base.Dir, blob(manifest.Layers[0].Digest)))
 		default:
 			http.NotFound(w, r)
@@ -66,10 +68,35 @@ func TestPullFromLocalRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := got.pull(t.Context(), "registry.test/example:test", registryTransport{handler}); err != nil {
+	cache := t.TempDir()
+	if err := got.pull(t.Context(), "registry.test/example:test", registryTransport{handler}, cache); err != nil {
 		t.Fatal(err)
 	}
 	if got.Paths["marker"] != tar.TypeReg || got.Layers[0].Digest != base.Layers[0].Digest {
 		t.Fatal("lost registry layer")
+	}
+	const ref = "registry.test/example:test"
+	fresh := func() *Layout {
+		l, err := New(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	if err := fresh().pull(t.Context(), ref, registryTransport{handler}, cache); err != nil || layers != 1 {
+		t.Fatal(layers, err)
+	}
+	offline := fresh()
+	if err := offline.loadReference(cache, ref); err != nil || offline.Paths["marker"] != tar.TypeReg {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cache, blob(base.Layers[0].Digest)), []byte("broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if fresh().loadReference(cache, ref) == nil {
+		t.Fatal("accepted corrupt cached layer")
+	}
+	if err := fresh().pull(t.Context(), ref, registryTransport{handler}, cache); err != nil || layers != 2 {
+		t.Fatal(layers, err)
 	}
 }

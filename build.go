@@ -5,14 +5,31 @@ package buildkit
 import (
 	"context"
 	"io"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"github.com/suguru/go-linux-buildkit/internal/builder"
 )
 
+// Event describes a completed step or guest phase. Durations are wall time.
+type Event = builder.Event
+
 // Options specifies an image build. Relative paths resolve against
 // the calling process's working directory.
 type Options struct {
+	// Jobs bounds independent stages. Zero defaults to one.
+	Jobs int
+	// Progress receives serialized events without command text or build arguments.
+	Progress func(Event)
+	// StageLog optionally receives RUN output instead of Stdout and Stderr.
+	// Calls are serialized. Copy the byte slice to retain it after return.
+	StageLog func(stage int, stream string, data []byte)
+	// SourceDateEpoch fixes modification times in newly generated layers.
+	SourceDateEpoch *time.Time
+	// NoCache bypasses COPY, ADD and RUN result caches.
+	NoCache bool
+	// Offline resolves unbound images from CacheDir and forbids network options.
+	Offline bool
 	// ContextDir contains Dockerfile and the files available to COPY.
 	ContextDir string
 	// Target selects a named stage. An empty target builds the last stage.
@@ -60,6 +77,7 @@ func Build(ctx context.Context, opts Options) (Result, error) {
 		return Result{}, err
 	}
 	id, err := builder.Build(ctx, builder.Options{
+		StageLog: opts.StageLog, Jobs: opts.Jobs, Progress: opts.Progress, SourceDateEpoch: opts.SourceDateEpoch, NoCache: opts.NoCache, Offline: opts.Offline,
 		Context: opts.ContextDir, Target: opts.Target, Output: opts.OutputDir, Bases: opts.Bases,
 		Contexts: opts.Contexts, AllowRemote: opts.AllowRemote, SSH: opts.SSH,
 		BuildArgs: opts.BuildArgs, Secrets: opts.Secrets, CacheDir: opts.CacheDir, Pull: opts.Pull, Network: opts.Network,

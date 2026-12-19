@@ -24,14 +24,14 @@ func TestBuildKitComparison(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	t.Logf("%s; %s; linux/arm64; FROM scratch", ctl(t, "--version"), ctl(t, "debug", "info"))
-	for _, fixture := range []string{"compat", "compat-onbuild"} {
+	for _, fixture := range []string{"compat", "compat-onbuild", "compat-parallel"} {
 		t.Run(fixture, func(t *testing.T) {
 			dir, err := filepath.Abs(filepath.Join("../../testdata", fixture))
 			if err != nil {
 				t.Fatal(err)
 			}
 			local, ref := filepath.Join(t.TempDir(), "image"), filepath.Join(t.TempDir(), "reference")
-			if _, err := Build(t.Context(), Options{Context: dir, Output: local}); err != nil {
+			if _, err := Build(t.Context(), Options{Context: dir, Output: local, Jobs: 2}); err != nil {
 				t.Fatal(err)
 			}
 			ctl(t, "build", "--frontend", "dockerfile.v0", "--local", "context="+dir, "--local", "dockerfile="+dir, "--opt", "platform=linux/arm64", "--output", "type=oci,tar=false,dest="+ref)

@@ -71,7 +71,7 @@ func TestScanExcludesMountTreesAndSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	got, err := scan(t.Context(), f, excluded)
+	got, err := scan(t.Context(), f, excluded, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
