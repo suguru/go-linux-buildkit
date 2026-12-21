@@ -94,11 +94,11 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 	defer f.Close()
 	mark("setup")
 	var capture guestCapture
-	before, err := capture.scan(ctx, f, excluded, opt.Baseline)
+	before, groups, err := capture.scan(ctx, f, excluded, opt.Baseline)
 	if err != nil {
 		return err
 	}
-	if err := prepareLinks(ctx, f, before); err != nil {
+	if err := prepareLinks(ctx, f, before, groups); err != nil {
 		return fmt.Errorf("prepare guest hard links: %w", err)
 	}
 	mark("baseline")
@@ -120,11 +120,11 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 		}
 	}
 	mark("sync")
-	after, err := capture.scan(ctx, f, excluded, nil)
+	after, groups, err := capture.scan(ctx, f, excluded, nil)
 	if err != nil {
 		return err
 	}
-	if err := resolveOverlayLinks(ctx, f, after); err != nil {
+	if err := resolveOverlayLinks(ctx, f, after, groups); err != nil {
 		return fmt.Errorf("resolve guest hard links: %w", err)
 	}
 	mark("scan")
@@ -186,13 +186,7 @@ func installSecrets(ctx context.Context, vm *linux.Machine, secrets []Secret, ex
 // Link aliases in the writable layer before RUN so writes through any name
 // remain visible through all its siblings. Only touch paths in the scan,
 // which excludes runtime mounts, secrets and guest-managed files.
-func prepareLinks(ctx context.Context, f *linux.FS, before tree) error {
-	groups := map[[2]uint64][]string{}
-	for name, e := range before {
-		if e.links > 1 {
-			groups[e.inode] = append(groups[e.inode], name)
-		}
-	}
+func prepareLinks(ctx context.Context, f *linux.FS, before tree, groups linkGroups) error {
 	parents := map[string]*linux.FileStat{}
 	for _, names := range groups {
 		if len(names) < 2 {
@@ -248,10 +242,9 @@ func prepareLinks(ctx context.Context, f *linux.FS, before tree) error {
 	return nil
 }
 
-func (s *guestCapture) scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline func(string, int64) ([32]byte, bool)) (tree, error) {
+func (s *guestCapture) scan(ctx context.Context, f *linux.FS, excluded map[string]bool, baseline func(string, int64) ([32]byte, bool)) (tree, linkGroups, error) {
 	result := tree{}
-	// Hash each inode once per scan, even if many names point at it.
-	hashes := map[[2]uint64][32]byte{}
+	groups := linkGroups{}
 	err := fs.WalkDir(f, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -287,13 +280,21 @@ func (s *guestCapture) scan(ctx context.Context, f *linux.FS, excluded map[strin
 			e.kind = tar.TypeReg
 			e.size = info.Size()
 			e.links = stat.Nlink
+			// Record only visible names and reuse the first one's digest.
+			// Empty files also participate in link preparation and resolution.
+			var siblings []string
 			if e.links > 1 {
 				e.inode = [2]uint64{stat.Dev, stat.Ino}
+				siblings = groups[e.inode]
+				if siblings == nil {
+					siblings = make([]string, 0, 2)
+				}
+				groups[e.inode] = append(siblings, name)
 			}
-			if e.size == 0 {
+			if len(siblings) > 0 {
+				e.hash = result[siblings[0]].hash
+			} else if e.size == 0 {
 				e.hash = sha256.Sum256(nil)
-			} else if sum, ok := hashes[e.inode]; ok && e.links > 1 {
-				e.hash = sum
 			} else {
 				known := false
 				if baseline != nil {
@@ -301,9 +302,6 @@ func (s *guestCapture) scan(ctx context.Context, f *linux.FS, excluded map[strin
 				}
 				if !known {
 					e.hash, err = s.hashFile(ctx, f, name, e.size)
-				}
-				if e.links > 1 {
-					hashes[e.inode] = e.hash
 				}
 			}
 		case info.Mode()&fs.ModeSymlink != 0:
@@ -315,7 +313,7 @@ func (s *guestCapture) scan(ctx context.Context, f *linux.FS, excluded map[strin
 		result[name] = e
 		return err
 	})
-	return result, err
+	return result, groups, err
 }
 
 // BenchmarkGuestScan and BenchmarkGuestDiff exercise the go-linux transport.

@@ -45,9 +45,11 @@ func benchmarkGuestCapture(b *testing.B, serialize bool) {
 	for _, tc := range []struct {
 		name        string
 		count, size int
+		linked      bool
 	}{
-		{"SmallFiles", 1000, 1024},
-		{"LargeFiles", 2, 8 << 20},
+		{"SmallFiles", 1000, 1024, false},
+		{"HardLinks", 1000, 1024, true},
+		{"LargeFiles", 2, 8 << 20, false},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			vm, err := linux.New(linux.Config{})
@@ -74,14 +76,25 @@ func benchmarkGuestCapture(b *testing.B, serialize bool) {
 			}
 			data := make([]byte, tc.size)
 			for i := range tc.count {
-				if err := f.WriteFile(fmt.Sprintf("fixture/item-%d", i), data, 0644); err != nil {
+				name := fmt.Sprintf("fixture/item-%d", i)
+				if tc.linked && i%2 == 1 {
+					if err := f.Link(fmt.Sprintf("fixture/item-%d", i-1), name); err != nil {
+						b.Fatal(err)
+					}
+					continue
+				}
+				if err := f.WriteFile(name, data, 0644); err != nil {
 					b.Fatal(err)
 				}
 			}
 			b.ReportAllocs()
-			b.SetBytes(int64(tc.count * tc.size))
+			bytes := int64(tc.count * tc.size)
+			if tc.linked {
+				bytes /= 2
+			}
+			b.SetBytes(bytes)
 			if serialize {
-				after, err := new(guestCapture).scan(b.Context(), f, excluded, nil)
+				after, _, err := new(guestCapture).scan(b.Context(), f, excluded, nil)
 				if err != nil {
 					b.Fatal(err)
 				}
@@ -97,9 +110,12 @@ func benchmarkGuestCapture(b *testing.B, serialize bool) {
 				return
 			}
 			for b.Loop() {
-				got, err := new(guestCapture).scan(b.Context(), f, excluded, nil)
+				got, groups, err := new(guestCapture).scan(b.Context(), f, excluded, nil)
 				if err != nil || len(got) != tc.count+1 {
 					b.Fatal(len(got), err)
+				}
+				if err := resolveOverlayLinks(b.Context(), f, got, groups); err != nil {
+					b.Fatal(err)
 				}
 			}
 		})

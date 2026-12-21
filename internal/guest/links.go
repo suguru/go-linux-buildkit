@@ -8,35 +8,34 @@ import (
 	linux "github.com/goccy/go-linux"
 )
 
+type linkGroups map[[2]uint64][]string
+
 // Overlayfs can report the lower inode for an existing file and the upper
 // inode for a new hard link to it. Check incomplete link groups only after
 // image processes stop, in the disposable guest, before emitting the diff.
-func resolveOverlayLinks(ctx context.Context, f *linux.FS, after tree) error {
+func resolveOverlayLinks(ctx context.Context, f *linux.FS, after tree, groups linkGroups) error {
 	type inode = [2]uint64
-	counts := map[inode]uint64{}
-	for _, e := range after {
-		if e.links > 1 {
-			counts[e.inode]++
-		}
-	}
-	if len(counts) < 2 {
+	if len(groups) < 2 {
 		return nil
 	}
 	// Equal metadata is only a candidate filter. Two different files can
 	// have identical bytes, modes, timestamps and link counts.
 	candidates := map[entry]map[inode]string{}
-	for name, e := range after {
-		if e.links <= 1 || counts[e.inode] >= e.links {
+	for id, paths := range groups {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := paths[0]
+		e := after[name]
+		if uint64(len(paths)) >= e.links {
 			continue
 		}
-		id := e.inode
 		e.inode = inode{}
 		if candidates[e] == nil {
 			candidates[e] = map[inode]string{}
 		}
 		candidates[e][id] = name
 	}
-	aliases := map[inode]inode{}
 	for meta, names := range candidates {
 		if len(names) < 2 {
 			continue
@@ -73,19 +72,15 @@ func resolveOverlayLinks(ctx context.Context, f *linux.FS, after tree) error {
 			if !ok {
 				return fmt.Errorf("unstable timestamp for %s", name)
 			}
-			aliases[id] = shared
+			for _, path := range groups[id] {
+				e := after[path]
+				e.inode = shared
+				after[path] = e
+			}
 		}
 		for name, atime := range saved {
 			if err := f.Chtimes(name, atime, meta.modified); err != nil {
 				return err
-			}
-		}
-	}
-	if len(aliases) > 0 {
-		for name, e := range after {
-			if id, ok := aliases[e.inode]; ok {
-				e.inode = id
-				after[name] = e
 			}
 		}
 	}

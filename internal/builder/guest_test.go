@@ -89,3 +89,19 @@ RUN read value < /value && echo "$value" > /observed`)
 	}
 	file(t, out, "observed", "new\n")
 }
+
+func TestRunPreservesEmptyHardLinksAcrossLayers(t *testing.T) {
+	opt := Options{Context: t.TempDir()}
+	write(t, opt.Context, "busybox", busybox(t))
+	out := build(t, opt, `FROM scratch
+COPY busybox /bin/sh
+COPY busybox /bin/ln
+RUN : >/empty && : >/unrelated
+RUN /bin/ln /empty /alias && /bin/ln /alias /third
+RUN test /empty -ef /alias && test /alias -ef /third && echo filled >/third
+RUN read value </empty && test "$value" = filled && test ! -s /unrelated`)
+	for _, name := range []string{"empty", "alias", "third"} {
+		file(t, out, name, "filled\n")
+	}
+	file(t, out, "unrelated", "")
+}

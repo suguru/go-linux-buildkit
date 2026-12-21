@@ -72,11 +72,24 @@ func TestScanExcludesMountTreesAndSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	got, err := new(guestCapture).scan(t.Context(), f, excluded, nil)
+	if err := f.WriteFile("empty", nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"alias", "mounted/hidden"} {
+		if err := f.Link("empty", name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, groups, err := new(guestCapture).scan(t.Context(), f, excluded, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"mounted", "mounted/input", "token", "proc", "sys", "dev"} {
+	empty := got["empty"]
+	paths := groups[empty.inode]
+	if empty.links != 3 || empty.hash != sha256.Sum256(nil) || got["alias"] != empty || len(paths) != 2 || paths[0] != "alias" || paths[1] != "empty" {
+		t.Fatalf("empty file group: %v, paths %v", empty, paths)
+	}
+	for _, name := range []string{"mounted", "mounted/input", "mounted/hidden", "token", "proc", "sys", "dev"} {
 		if _, ok := got[name]; ok {
 			t.Errorf("included %s", name)
 		}
