@@ -30,9 +30,11 @@ type Options struct {
 	Phase     func(string, time.Duration)
 	Args, Env []string
 	Network   bool
-	Mounts    []linux.Mount
-	Secrets   []Secret
-	Setup     []Setup
+	// AllowPrivateHosts applies only with Network.
+	AllowPrivateHosts []string
+	Mounts            []linux.Mount
+	Secrets           []Secret
+	Setup             []Setup
 }
 
 func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.Writer, tw layers.LayerWriter) error {
@@ -61,6 +63,9 @@ func Run(ctx context.Context, dir, cache string, opt Options, stdout, stderr io.
 	config := linux.Config{Image: img, Mounts: opt.Mounts}
 	if opt.Network {
 		config.Network.Allow = []*guestnet.AllowPolicy{guestnet.AllowAll()}
+		for _, host := range opt.AllowPrivateHosts {
+			config.Network.Allow = append(config.Network.Allow, guestnet.Allow(host).AllowPrivateIP())
+		}
 	}
 	vm, err := linux.New(config)
 	if err != nil {

@@ -60,6 +60,10 @@ func main() {
 	opt.Secrets = map[string][]byte{}
 	flag.BoolVar(&opt.Pull, "pull", false, "pull unbound bases from public registries")
 	flag.BoolVar(&opt.Network, "network", false, "allow RUN to reach public network destinations")
+	flag.Func("allow-private-host", "exact hostname RUN may reach at private addresses (repeatable, requires --network)", func(v string) error {
+		opt.AllowPrivateHosts = append(opt.AllowPrivateHosts, v)
+		return nil
+	})
 	flag.StringVar(&opt.CacheDir, "cache-dir", "", "persistent build cache outside context")
 	flag.Func("build-arg", "NAME=value (repeatable)", func(v string) error {
 		k, value, ok := strings.Cut(v, "=")

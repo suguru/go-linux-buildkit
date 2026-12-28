@@ -55,6 +55,9 @@ type Options struct {
 	Pull bool
 	// Network permits RUN to access public network destinations.
 	Network bool
+	// AllowPrivateHosts lists exact hostnames that RUN may reach even when they
+	// resolve to private addresses, as names behind a VPN can. Requires Network.
+	AllowPrivateHosts []string
 	// Stdout and Stderr receive RUN output. Nil discards the respective stream.
 	Stdout, Stderr io.Writer
 }
@@ -81,7 +84,8 @@ func Build(ctx context.Context, opts Options) (Result, error) {
 		Context: opts.ContextDir, Target: opts.Target, Output: opts.OutputDir, Bases: opts.Bases,
 		Contexts: opts.Contexts, AllowRemote: opts.AllowRemote, SSH: opts.SSH,
 		BuildArgs: opts.BuildArgs, Secrets: opts.Secrets, CacheDir: opts.CacheDir, Pull: opts.Pull, Network: opts.Network,
-		Stdout: opts.Stdout, Stderr: opts.Stderr,
+		AllowPrivateHosts: opts.AllowPrivateHosts,
+		Stdout:            opts.Stdout, Stderr: opts.Stderr,
 	})
 	if err != nil {
 		return Result{}, err
