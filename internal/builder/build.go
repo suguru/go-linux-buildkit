@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -35,6 +36,7 @@ type Options struct {
 	Secrets                 map[string][]byte
 	CacheDir                string
 	Pull, Network, NoCache  bool
+	AllowPrivateHosts       []string
 	Stdout, Stderr          io.Writer
 }
 
@@ -116,6 +118,19 @@ var runtimeVersion = func() string {
 	return "unknown"
 }()
 
+// Reject addresses and patterns, which go-linux rules would also accept.
+func validHost(host string) bool {
+	if _, err := netip.ParseAddr(host); err == nil || len(host) > 253 {
+		return false
+	}
+	for label := range strings.SplitSeq(host, ".") {
+		if label == "" || len(label) > 63 || strings.Trim(label, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != "" {
+			return false
+		}
+	}
+	return true
+}
+
 func Build(ctx context.Context, opt Options) (digest.Digest, error) {
 	if opt.SourceDateEpoch != nil {
 		t := opt.SourceDateEpoch.UTC().Truncate(time.Second)
@@ -126,6 +141,14 @@ func Build(ctx context.Context, opt Options) (digest.Digest, error) {
 	}
 	if opt.Offline && (opt.CacheDir == "" || opt.Pull || opt.Network || opt.AllowRemote) {
 		return "", fmt.Errorf("offline requires a cache directory and disables pull, network and remote ADD")
+	}
+	if len(opt.AllowPrivateHosts) > 0 && !opt.Network {
+		return "", fmt.Errorf("private hosts require network access")
+	}
+	for _, host := range opt.AllowPrivateHosts {
+		if !validHost(host) {
+			return "", fmt.Errorf("invalid private host %q: expected an exact hostname without a scheme, port or wildcard", host)
+		}
 	}
 	if opt.Jobs < 0 {
 		return "", fmt.Errorf("jobs must be positive")

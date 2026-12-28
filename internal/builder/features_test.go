@@ -4,7 +4,11 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
+	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -234,6 +238,117 @@ func TestInvalidFeaturesDoNotPublish(t *testing.T) {
 		}
 		if _, err := os.Stat(opt.Output); !os.IsNotExist(err) {
 			t.Fatalf("published invalid step %s", line)
+		}
+	}
+}
+
+func TestRejectsInvalidPrivateHosts(t *testing.T) {
+	for _, tc := range []struct {
+		host    string
+		network bool
+		want    string
+	}{
+		{"github.com", false, "require network"},
+		{"", true, "invalid private host"},
+		{"*", true, "invalid private host"},
+		{"*.github.com", true, "invalid private host"},
+		{"github.*", true, "invalid private host"},
+		{"100.110.233.56", true, "invalid private host"},
+		{"100.64.0.0/10", true, "invalid private host"},
+		{"::1", true, "invalid private host"},
+		{"github.com:443", true, "invalid private host"},
+		{"https://github.com", true, "invalid private host"},
+	} {
+		_, err := Build(t.Context(), Options{
+			Context: t.TempDir(), Output: filepath.Join(t.TempDir(), "image"),
+			Network: tc.network, AllowPrivateHosts: []string{tc.host},
+		})
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("host %q: expected %q, got %v", tc.host, tc.want, err)
+		}
+	}
+	if !validHost("release-assets.githubusercontent.com") || !validHost("build_cache") {
+		t.Error("rejected a valid hostname")
+	}
+}
+
+// resolveTo answers every A query with ip, as DNS behind a VPN can.
+func resolveTo(t *testing.T, ip net.IP) {
+	t.Helper()
+	dns, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := net.DefaultResolver
+	net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return new(net.Dialer).DialContext(ctx, "udp4", dns.LocalAddr().String())
+	}}
+	t.Cleanup(func() { net.DefaultResolver = old; dns.Close() })
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := dns.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			// Echo the ID and question, then point one A record at its name.
+			end := 12
+			for end < n && buf[end] != 0 {
+				end += int(buf[end]) + 1
+			}
+			end += 5
+			if end > n {
+				continue
+			}
+			reply := slices.Concat(buf[:2], []byte{0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0}, buf[12:end],
+				[]byte{0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4}, ip.To4())
+			dns.WriteTo(reply, from)
+		}
+	}()
+}
+
+func TestAllowPrivateHosts(t *testing.T) {
+	const host = "private.example"
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ip net.IP
+	for _, addr := range addrs {
+		if n, ok := addr.(*net.IPNet); ok && n.IP.To4() != nil && n.IP.IsPrivate() {
+			ip = n.IP
+			break
+		}
+	}
+	if ip == nil {
+		t.Skip("no private IPv4 address on this host")
+	}
+	l, err := net.Listen("tcp4", net.JoinHostPort(ip.String(), "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveTo(t, ip)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "reached") })}
+	go server.Serve(l)
+	defer server.Close()
+	opt := Options{Context: t.TempDir(), Network: true}
+	write(t, opt.Context, "busybox", busybox(t))
+	for _, tc := range []struct {
+		hosts []string
+		flag  string
+		want  bool
+	}{
+		{nil, "", false},
+		{[]string{"other.example"}, "", false},
+		{[]string{host}, "", true},
+		{[]string{host}, "--network=none ", false},
+	} {
+		opt.AllowPrivateHosts = tc.hosts
+		var log bytes.Buffer
+		opt.Stdout = &log
+		build(t, opt, fmt.Sprintf("FROM scratch\nCOPY busybox /bin/sh\nCOPY busybox /bin/wget\nRUN %s/bin/wget -T 5 -qO- http://%s/ || echo refused", tc.flag, net.JoinHostPort(host, fmt.Sprint(l.Addr().(*net.TCPAddr).Port))))
+		if got := strings.Contains(log.String(), "reached"); got != tc.want {
+			t.Errorf("hosts=%v flag=%q reached=%t, log %s", tc.hosts, tc.flag, got, log.String())
 		}
 	}
 }

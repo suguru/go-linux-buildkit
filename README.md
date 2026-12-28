@@ -96,6 +96,7 @@ The default build uses local inputs and keeps guest networking off. The CLI and 
 | `--build-arg NAME=value` | `BuildArgs` | Override a declared build argument. |
 | `--pull` | `Pull` | Allow anonymous registry pulls for unbound bases and copy or mount sources, selecting Linux arm64. |
 | `--network` | `Network` | Allow guest commands to reach public network destinations through go-linux. |
+| `--allow-private-host github.com` | `AllowPrivateHosts` | Let guest commands reach an exact hostname at a private address, on any port. Requires `--network`. Repeat for each host, including redirect targets. |
 | `--cache-dir path` | `CacheDir` | Persist layer results and cache mounts in a trusted directory outside the context. |
 | `--build-context name=path` | `Contexts` | Bind a local directory for `COPY --from` or mount inputs. |
 | `--allow-remote` | `AllowRemote` | Allow the host to fetch HTTP(S) and Git sources for `ADD`. |
